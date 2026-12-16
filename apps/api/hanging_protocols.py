@@ -146,6 +146,10 @@ def exchange_viewer_session():
             if not handoff or handoff['study_iuid'] != study_iuid or handoff['consumed_at'] or handoff['expires_at'] <= now:
                 connection.rollback()
                 return jsonify({'success': False, 'message': 'El handoff venció o ya fue utilizado'}), 401
+            cursor.execute('SELECT EXISTS (SELECT 1 FROM nextris.available_pacs_study WHERE study_iuid=%s) AS available', (study_iuid,))
+            if not cursor.fetchone()['available']:
+                connection.rollback()
+                return jsonify({'success': False, 'message': 'El estudio no tiene imágenes disponibles'}), 404
             cursor.execute("UPDATE nextris.tb_viewer_handoff SET consumed_at = NOW() WHERE code_hash = %s", (digest,))
             connection.commit()
 
@@ -165,6 +169,7 @@ def exchange_viewer_session():
             'expiresIn': dicom_token.get('expires_in', 300),
             'viewerExpiresIn': 28800,
             'personalizationEnabled': not is_patient,
+            'clinicalAccess': bool(handoff['user_type']) and not is_patient,
         }}), 200
     except (KeyError, requests.RequestException):
         return jsonify({'success': False, 'message': 'No se pudo iniciar la sesión DICOM'}), 502
@@ -181,6 +186,9 @@ def refresh_viewer_session():
         return jsonify({'success': False, 'message': 'La sesión no permite renovación'}), 403
     if not DICOM_UID.fullmatch(study_iuid) or study_iuid != claims.get('study_iuid'):
         return jsonify({'success': False, 'message': 'El estudio no corresponde a la sesión'}), 403
+    from apps.services.image_deletions import study_has_images
+    if not study_has_images(study_iuid):
+        return jsonify({'success': False, 'message': 'El estudio no tiene imágenes disponibles'}), 404
     try:
         dicom_token = _request_dicom_token()
         return jsonify({'success': True, 'data': {

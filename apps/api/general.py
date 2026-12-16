@@ -26,7 +26,7 @@ from apps.api.viewer_share_service import (
     short_share_url as build_share_url,
     token_hash as hash_share_token,
 )
-from apps.api.permissions import require_permission
+from apps.api.permissions import require_permission, require_any_permission, user_has_permission_code
 
 # Cache temporal en memoria para tokens de visor (en producción usar Redis)
 viewer_tokens_cache = {}
@@ -58,22 +58,8 @@ def _identity_id():
 
 
 def _is_external_access_admin(cursor):
-    """Gestión de accesos compartidos: solo personal administrativo."""
-    user_id = _identity_id()
-    if not user_id:
-        return False
-    cursor.execute(
-        """
-        SELECT LOWER(TRIM(COALESCE(r.description, '')))
-        FROM nextris.tbuser u
-        LEFT JOIN nextris.isrole r ON r.guid = u.idrole
-        WHERE u.guid = %s
-        LIMIT 1
-        """,
-        (str(user_id),),
-    )
-    row = cursor.fetchone()
-    return bool(row and row[0] in ('sysadmin', 'admin', 'administrador'))
+    """Administrative shared links follow the saved Gestión permission."""
+    return user_has_permission_code(_identity_id(), 'tabs.gestion.view')
 
 
 def _iso_utc(value):
@@ -137,6 +123,9 @@ def _create_viewer_handoff(user_id, study_iuid, user_type='staff'):
     puede imponer una FK a una sola de esas tablas; ``user_type`` conserva el
     espacio de nombres que debe usarse al intercambiar la sesión.
     """
+    from apps.services.image_deletions import study_has_images
+    if not study_has_images(study_iuid):
+        raise ValueError('El estudio no tiene imágenes disponibles')
     if os.environ.get('VIEWER_HANDOFF_MODE', 'exchange').lower() == 'legacy':
         token_data = _request_viewer_keycloak_token()
         params = urlencode({'access_token': token_data['access_token'], 'study_uid': study_iuid})
@@ -330,6 +319,10 @@ def _load_share_scope(raw_token):
         row = cursor.fetchone()
         if not row or row[3] or not row[2] or datetime.utcnow() >= row[2]:
             return None
+        if (row[4] or 'image_share') == 'image_share':
+            from apps.services.image_deletions import study_has_images
+            if not study_has_images(row[1]):
+                return None
         return {
             'guid': row[0],
             'study_iuid': str(row[1]),
@@ -351,7 +344,7 @@ def _requested_study_uid(dicom_path):
     return match.group(1) if match else None
 
 
-@api_blueprint.route('/general/share-dicom/<raw_token>/<path:dicom_path>', methods=['GET', 'POST', 'OPTIONS'])
+@api_blueprint.route('/general/share-dicom/<raw_token>/<path:dicom_path>', methods=['GET', 'OPTIONS'])
 def share_dicom_gateway(raw_token, dicom_path):
     """Gateway DICOMweb para enlaces públicos, estrictamente study-scoped."""
     if request.method == 'OPTIONS':
@@ -365,6 +358,17 @@ def share_dicom_gateway(raw_token, dicom_path):
         requested_uid = _requested_study_uid(dicom_path)
         if requested_uid != scope['study_iuid']:
             return jsonify({'success': False, 'message': 'Estudio no autorizado'}), 403
+
+        from apps.services.image_deletions import study_has_images
+        if not study_has_images(scope['study_iuid']):
+            return jsonify({'success': False, 'message': 'El estudio no tiene imágenes disponibles'}), 404
+
+        # Public access always uses the normal archive view, never an IOCM recovery AE.
+        import re
+        archive_aet = os.getenv('PACS_STOW_URL', 'https://localhost:8080/dcm4chee-arc/aets/DCM4CHEE/rs/studies').split('/aets/')[1].split('/')[0]
+        aet_match = re.search(r'/aets/([^/]+)/', '/' + dicom_path)
+        if aet_match and aet_match.group(1) != archive_aet:
+            return jsonify({'success': False, 'message': 'Archivo DICOM no autorizado'}), 403
 
         try:
             access_token = _request_viewer_keycloak_token().get('access_token')
@@ -418,6 +422,7 @@ def _ensure_share_link_raw_token_column(connection):
 
 @api_blueprint.route('/general/viewer-url', methods=['POST'])
 @jwt_required()
+@require_permission('images.view')
 def get_viewer_url():
     """
     Obtener URL del visor para un estudio específico
@@ -471,7 +476,7 @@ def get_viewer_url():
         
         # Obtener studyinstanceuid del examen
         cursor.execute("""
-            SELECT studyinstanceuid
+            SELECT nextris.available_study_for_exam(guid)
             FROM nextris.tbexamination
             WHERE guid = %s
         """, (examination_id,))
@@ -809,6 +814,8 @@ def get_viewer_url_by_iuid():
 
         study_iuid = data['study_iuid']
         user_id = get_jwt_identity()
+        if get_jwt().get('user_type', '').lower() != 'patient' and not user_has_permission_code(user_id, 'images.view'):
+            return jsonify(success=False, message='No tiene permiso: images.view'), 403
 
         db_config = get_db_config()
         connection = psycopg2.connect(**db_config)
@@ -816,7 +823,7 @@ def get_viewer_url_by_iuid():
 
         # Buscar el estudio en PACS
         cursor.execute(
-            "SELECT pk FROM public.study WHERE study_iuid = %s",
+            "SELECT pk FROM nextris.available_pacs_study WHERE study_iuid = %s",
             (study_iuid,)
         )
         result = cursor.fetchone()
@@ -867,7 +874,7 @@ def get_viewer_url_by_iuid():
 
 @api_blueprint.route('/general/viewer-share-links', methods=['POST'])
 @jwt_required()
-@require_permission('images.share_link', include_role_permissions=True)
+@require_any_permission('images.share_link', 'worklist.share')
 def create_viewer_share_link():
     """
     Crea un enlace temporal para compartir acceso al visor de un estudio PACS.
@@ -912,7 +919,7 @@ def create_viewer_share_link():
         cursor.execute(
             """
             SELECT s.pk, s.location_id, s.study_desc, COALESCE(pn.alphabetic_name, '')
-            FROM public.study s
+            FROM nextris.available_pacs_study s
             LEFT JOIN public.patient p ON p.pk = s.patient_fk
             LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
             WHERE s.study_iuid = %s
@@ -1322,6 +1329,7 @@ def revoke_shared_access_link(share_guid):
 
 @api_blueprint.route('/general/viewer-share-links/active', methods=['GET'])
 @jwt_required()
+@require_permission('images.share_link')
 def get_active_viewer_share_links():
     """
     Retorna links activos por study_iuid para estudios a los que el usuario tiene acceso.
@@ -1483,7 +1491,7 @@ def _get_public_case_scope(short_code):
 
 @api_blueprint.route('/reports/<exam_id>/case-link', methods=['POST'])
 @jwt_required()
-@require_permission('images.share_link', include_role_permissions=True)
+@require_any_permission('images.share_link', 'worklist.share')
 def create_staff_case_link(exam_id):
     """Genera un Case Link para personal autorizado sobre la ubicación del examen."""
     connection = None
@@ -1586,7 +1594,7 @@ def get_public_case(short_code):
                 CASE WHEN COALESCE(ex.isreported, 0) = 1 AND r.guid IS NOT NULL
                      THEN TRUE ELSE FALSE END AS report_available,
                 (SELECT COUNT(*)
-                 FROM public.instance i
+                 FROM nextris.available_pacs_instance i
                  INNER JOIN public.series sr ON sr.pk = i.series_fk
                  WHERE sr.study_fk = ps.pk) AS image_count
             FROM nextris.tbviewer_share_link sl
@@ -1599,7 +1607,7 @@ def get_public_case(short_code):
             LEFT JOIN nextris.ismodality m ON m.guid = st.modality_id
             LEFT JOIN LATERAL (
                 SELECT sr.modality
-                FROM public.series sr
+                FROM nextris.available_pacs_series sr
                 WHERE sr.study_fk = ps.pk
                 LIMIT 1
             ) first_series ON TRUE
@@ -1617,7 +1625,6 @@ def get_public_case(short_code):
         if not row:
             return jsonify({'success': False, 'message': 'Estudio no encontrado'}), 404
 
-        report_available = bool(row[14])
         public_base = _get_public_api_url()
         return jsonify({
             'success': True,
@@ -1643,9 +1650,9 @@ def get_public_case(short_code):
                     'institution': row[11] or None,
                     'referring_physician': row[10].strip() or None,
                 },
-                'report_available': report_available,
-                'viewer_url': f'{public_base}/api/s/{quote(short_code, safe="")}/viewer',
-                'report_url': f'{public_base}/api/s/{quote(short_code, safe="")}/report' if report_available else None,
+                'report_available': bool(row[14]),
+                'viewer_url': f'{public_base}/api/s/{quote(short_code, safe="")}/viewer' if int(row[15] or 0) > 0 else None,
+                'report_url': f'{public_base}/api/s/{quote(short_code, safe="")}/report',
             },
         }), 200
     except Exception as error:
@@ -1665,6 +1672,10 @@ def open_public_case_viewer(short_code):
     if not scope:
         return '<h1>Enlace inválido o expirado</h1>', 404
 
+    from apps.services.image_deletions import study_has_images
+    if not study_has_images(scope['study_iuid']):
+        return '<h1>El estudio no tiene imágenes disponibles</h1>', 404
+
     viewer_params = urlencode({
         'StudyInstanceUIDs': scope['study_iuid'],
         'share_token': short_code,
@@ -1674,49 +1685,27 @@ def open_public_case_viewer(short_code):
 
 @api_blueprint.route('/s/<short_code>/report', methods=['GET'])
 def get_public_case_report(short_code):
-    """Devuelve el reporte disponible del Case Link sin requerir JWT."""
+    """Consulta el mismo documento del portal, limitado al estudio compartido."""
+    from apps.services.patient_report_document import resolve_case_report_view
+    from apps.services.report_view_service import ReportViewUnavailable
+
     scope = _get_public_case_scope(short_code)
     if not scope:
-        return jsonify({'success': False, 'message': 'Enlace inválido o expirado'}), 404
-
-    connection = None
-    cursor = None
-    try:
-        connection = psycopg2.connect(**get_db_config())
-        cursor = connection.cursor()
-        cursor.execute("""
-            SELECT r.guid, ex.guid, ex.localacc
-            FROM nextris.tbexamination ex
-            INNER JOIN nextris.tbreport r ON r.idexamination = ex.guid
-            WHERE ex.studyinstanceuid = %s
-              AND ex.isreported = 1
-            ORDER BY ex.createdon DESC
-            LIMIT 1
-        """, (scope['study_iuid'],))
-        row = cursor.fetchone()
-        if not row or not row[0]:
-            return jsonify({'success': False, 'message': 'Reporte no disponible'}), 404
-
-        from io import BytesIO
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
+        response = jsonify({'success': False, 'message': 'Enlace inválido o expirado'})
+        response.status_code = 404
+    else:
         try:
-            rendered = render_report_pdf(row[1])
-        except ReportPdfNotAvailable:
-            return jsonify({'success': False, 'message': 'Reporte no disponible', 'code': 'REPORT_NOT_AVAILABLE'}), 404
-        response = send_file(
-            BytesIO(rendered.content),
-            as_attachment=request.args.get('download', '').lower() in ('1', 'true', 'yes', 'on'),
-            download_name=rendered.filename,
-            mimetype='application/pdf',
-            max_age=0,
-        )
-        response.headers['Cache-Control'] = 'no-store'
-        return response
-    finally:
-        if cursor:
-            cursor.close()
-        if connection:
-            connection.close()
+            data = resolve_case_report_view(scope['study_iuid'])
+            response = jsonify({'success': True, 'data': data})
+        except ReportViewUnavailable as error:
+            response = jsonify({'success': False, 'message': str(error), 'code': error.code})
+            response.status_code = error.status
+        except Exception:
+            current_app.logger.exception('No se pudo abrir el informe del Case Link')
+            response = jsonify({'success': False, 'message': 'No se pudo abrir el informe'})
+            response.status_code = 500
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 def _report_share_row(report_id, cursor):
@@ -1737,6 +1726,7 @@ def _report_share_row(report_id, cursor):
 
 @api_blueprint.route('/reports/<report_id>/share-link', methods=['POST'])
 @jwt_required()
+@require_permission('images.share_link')
 def create_report_share_link(report_id):
     """Genera un enlace público persistente y acotado al estudio del reporte."""
     connection = None
@@ -1766,6 +1756,7 @@ def create_report_share_link(report_id):
 
 @api_blueprint.route('/reports/<report_id>/share-link', methods=['GET'])
 @jwt_required()
+@require_permission('images.share_link')
 def get_report_share_link(report_id):
     connection = None
     try:
@@ -1806,6 +1797,7 @@ def get_report_share_link(report_id):
 
 @api_blueprint.route('/reports/<report_id>/share-link', methods=['DELETE'])
 @jwt_required()
+@require_permission('images.share_link')
 def revoke_report_share_link(report_id):
     connection = None
     try:
@@ -1837,6 +1829,7 @@ def revoke_report_share_link(report_id):
 
 @api_blueprint.route('/share-links/<share_guid>/revoke', methods=['POST'])
 @jwt_required()
+@require_permission('images.share_link')
 def revoke_share_link_by_guid(share_guid):
     """Revoca un enlace concreto usando su identificador interno."""
     connection = None

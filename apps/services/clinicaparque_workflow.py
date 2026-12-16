@@ -218,11 +218,13 @@ def _upsert_optional_report(cursor, exam_id: str, report_payload: Mapping[str, A
     if clean_rad_id:
         cursor.execute(
             """
-            SELECT guid FROM nextris.tbuser
-            WHERE username = %s OR nationalnumber = %s
+            SELECT u.guid FROM nextris.tbuser u
+            LEFT JOIN nextris.tbuser_medical_data md ON md.user_id = u.guid
+            WHERE md.integration_id_1 = %s OR u.username = %s OR u.nationalnumber = %s
+            ORDER BY (md.integration_id_1 = %s) DESC NULLS LAST
             LIMIT 1
             """,
-            (clean_rad_id, clean_rad_id),
+            (clean_rad_id, clean_rad_id, clean_rad_id, clean_rad_id),
         )
         physician = cursor.fetchone()
         if not physician:

@@ -6,7 +6,7 @@ Permite a los pacientes gestionar su perfil y acceder a su información
 
 from flask import jsonify, request, send_file, current_app, Response
 from io import BytesIO
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 import psycopg2
 import requests
 from datetime import datetime
@@ -14,9 +14,11 @@ import os
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.base import MIMEBase
-from email import encoders
 from urllib.parse import urlparse
+from apps.services.patient_email_verification import (
+    VerificationError, normalize_email, require_password_change_email, email_verification_enabled,
+    send_verification, confirm_verification,
+)
 from apps.api import api_blueprint
 from apps.api.viewer_share_service import create_for_exam as create_share_for_exam
 
@@ -31,6 +33,16 @@ def get_db_config():
 # ====================================================================
 # MIS DATOS - PERFIL DEL PACIENTE
 # ====================================================================
+
+def _can_change_patient_password(email, verified):
+    if email_verification_enabled():
+        return verified
+    try:
+        normalize_email(email)
+        return True
+    except VerificationError:
+        return False
+
 
 @api_blueprint.route('/patient-portal/my-profile', methods=['GET'])
 @jwt_required()
@@ -96,7 +108,13 @@ def get_my_profile():
                 dp.sexcode,
                 dp.phone,
                 dp.email,
-                dp.healthcard
+                dp.healthcard,
+                dp.address,
+                dp.city,
+                dp.state,
+                dp.zip_code,
+                (up.verified_email IS NOT NULL AND
+                 up.verified_email = lower(btrim(dp.email))) AS email_verified
             FROM nextris.tbuser_patient up
             INNER JOIN nextris.datapatient dp ON up.datapatient_id = dp.guid
             WHERE up.guid = %s
@@ -147,7 +165,14 @@ def get_my_profile():
             'sex': sex_text,
             'phone': result[10],
             'email': result[11],
-            'health_card': result[12]
+            'health_card': result[12],
+            'address': result[13],
+            'city': result[14],
+            'state': result[15],
+            'zip_code': result[16],
+            'email_verified': bool(result[17]),
+            'email_verification_enabled': email_verification_enabled(),
+            'can_change_password': _can_change_patient_password(result[11], bool(result[17]))
         }
         
         return jsonify({
@@ -174,13 +199,15 @@ def update_my_profile():
     Body JSON (todos opcionales):
     {
         "phone": "+5491112345678",
-        "email": "nuevo.email@example.com"
+        "email": "nuevo.email@example.com",
+        "address": "Calle Falsa 123",
+        "city": "Buenos Aires",
+        "state": "CABA",
+        "zip_code": "1000"
     }
     
-    NOTA: Campos como nombre, apellido, DNI, fecha de nacimiento, sexo, 
-    dirección, ciudad, estado y código postal NO se pueden modificar 
-    desde el portal del paciente por seguridad.
-    Deben ser actualizados por personal administrativo.
+    Nombre, apellido, DNI, fecha de nacimiento y sexo deben ser actualizados
+    por personal administrativo.
     
     Returns:
     {
@@ -226,21 +253,39 @@ def update_my_profile():
         
         datapatient_id = result[0]
         
-        # Campos permitidos para actualizar desde el portal
-        # Solo phone y email están disponibles en la tabla datapatient
+        # Solo los datos de contacto pueden ser modificados por el paciente.
         allowed_fields = {
-            'phone': 'phone',
-            'email': 'email'
+            'phone': 50,
+            'email': 150,
+            'address': 255,
+            'city': 100,
+            'state': 100,
+            'zip_code': 20,
         }
         
         # Construir query de actualización solo con campos permitidos
         updates = []
         params = []
         
-        for json_field, db_field in allowed_fields.items():
+        for json_field, max_length in allowed_fields.items():
             if json_field in data:
-                updates.append(f"{db_field} = %s")
-                params.append(data[json_field])
+                value = data[json_field]
+                if not isinstance(value, str) or len(value.strip()) > max_length:
+                    cursor.close()
+                    connection.close()
+                    return jsonify({
+                        'success': False,
+                        'message': f'Valor inválido para {json_field}'
+                    }), 400
+                if json_field == 'email' and value.strip():
+                    try:
+                        value = normalize_email(value)
+                    except VerificationError as exc:
+                        cursor.close()
+                        connection.close()
+                        return jsonify(success=False, message=str(exc)), exc.status
+                updates.append(f"{json_field} = %s")
+                params.append(value.strip() or None)
         
         if not updates:
             cursor.close()
@@ -267,6 +312,58 @@ def update_my_profile():
             'success': False,
             'message': f'Error: {str(e)}'
         }), 500
+
+
+@api_blueprint.route('/patient-portal/email-verification/send', methods=['POST'])
+@jwt_required()
+def send_patient_email_verification():
+    return _patient_email_verification(confirm=False)
+
+
+@api_blueprint.route('/patient-portal/email-verification/confirm', methods=['POST'])
+@jwt_required()
+def confirm_patient_email_verification():
+    return _patient_email_verification(confirm=True)
+
+
+def _patient_email_verification(confirm):
+    if get_jwt().get('user_type') != 'patient':
+        return jsonify(success=False, message='Acceso exclusivo para pacientes'), 403
+    if not email_verification_enabled():
+        return jsonify(success=False, message='La validación de email está deshabilitada'), 403
+    connection = None
+    try:
+        connection = psycopg2.connect(**get_db_config())
+        with connection.cursor() as cursor:
+            try:
+                if confirm:
+                    data = request.get_json(silent=True) or {}
+                    confirm_verification(cursor, get_jwt_identity(), data.get('code'))
+                else:
+                    from apps.api.auth import _send_code_email
+                    smtp_config = None
+                    if not (os.getenv('RESEND_API_KEY')) and not (os.getenv('SMTP_USER') and os.getenv('SMTP_PASSWORD')):
+                        cursor.execute("""SELECT smtp_server, smtp_port, smtp_user, smtp_password,
+                            smtp_from, smtp_from_name, use_tls FROM nextris.app_config WHERE id = 1""")
+                        row = cursor.fetchone()
+                        if row and row[2] and row[3]:
+                            smtp_config = dict(zip(('smtp_server', 'smtp_port', 'smtp_user', 'smtp_password', 'smtp_from', 'smtp_from_name', 'use_tls'), row))
+                    send_verification(cursor, get_jwt_identity(),
+                                      lambda email, code: _send_code_email(email, code, smtp_config))
+            except VerificationError as exc:
+                connection.commit()
+                return jsonify(success=False, message=str(exc)), exc.status
+        connection.commit()
+        message = 'Email validado correctamente' if confirm else 'Enviamos un código a su email. Vence en 30 minutos'
+        return jsonify(success=True, message=message), 200
+    except Exception:
+        if connection:
+            connection.rollback()
+        current_app.logger.exception('Error en verificación de email del paciente')
+        return jsonify(success=False, message='No se pudo completar la validación. Intente nuevamente'), 503
+    finally:
+        if connection:
+            connection.close()
 
 
 @api_blueprint.route('/patient-portal/change-password', methods=['POST'])
@@ -333,6 +430,14 @@ def patient_change_password():
         connection = psycopg2.connect(**config)
         cursor = connection.cursor()
         
+        try:
+            require_password_change_email(cursor, patient_user_id)
+        except VerificationError as exc:
+            connection.rollback()
+            cursor.close()
+            connection.close()
+            return jsonify(success=False, message=str(exc)), exc.status
+
         # Verificar la contraseña actual
         cursor.execute(
             "SELECT password FROM nextris.tbuser_patient WHERE guid = %s",
@@ -365,7 +470,7 @@ def patient_change_password():
         new_password_hash = generate_password_hash(new_password)
         
         cursor.execute(
-            "UPDATE nextris.tbuser_patient SET password = %s WHERE guid = %s",
+            "UPDATE nextris.tbuser_patient SET password = %s, firstlogin = 0 WHERE guid = %s",
             (new_password_hash, patient_user_id)
         )
         
@@ -489,7 +594,7 @@ def get_my_studies():
                     WHEN COALESCE(ex.isimage, 0) = 1
                          AND ex.studyinstanceuid IS NOT NULL
                          AND ex.studyinstanceuid != ''
-                         AND ps.pk IS NOT NULL
+                         AND nextris.available_study_for_exam(ex.guid) IS NOT NULL
                     THEN true
                     ELSE false
                 END as has_images,
@@ -501,7 +606,7 @@ def get_my_studies():
                     ELSE 'Normal'
                 END as urgency,
                 r.date as report_date,
-                ex.studyinstanceuid,
+                nextris.available_study_for_exam(ex.guid) AS studyinstanceuid,
                 ps.study_date,
                 ps.study_time
             FROM nextris.tbexamination ex
@@ -510,7 +615,7 @@ def get_my_studies():
             LEFT JOIN public.study ps ON ex.studyinstanceuid = ps.study_iuid
             LEFT JOIN LATERAL (
                 SELECT psr.modality
-                FROM public.series psr
+                FROM nextris.available_pacs_series psr
                 WHERE psr.study_fk = ps.pk
                 LIMIT 1
             ) first_series ON true
@@ -656,14 +761,14 @@ def create_patient_case_link(exam_id):
         connection = psycopg2.connect(**get_db_config())
         cursor = connection.cursor()
         cursor.execute("""
-            SELECT ex.guid, ex.studyinstanceuid,
+            SELECT ex.guid, nextris.available_study_for_exam(ex.guid) AS studyinstanceuid,
                    COALESCE(ex.isimage, 0) = 1
                    AND ex.studyinstanceuid IS NOT NULL
                    AND ex.studyinstanceuid <> ''
                    AND EXISTS (
                        SELECT 1
-                       FROM public.study ps
-                       WHERE ps.study_iuid = ex.studyinstanceuid
+                       FROM nextris.available_pacs_study ps
+                       WHERE ps.study_iuid = nextris.available_study_for_exam(ex.guid)
                    ) AS has_images
             FROM nextris.tbuser_patient up
             INNER JOIN nextris.tbexamination ex ON ex.idpatient = up.datapatient_id
@@ -731,14 +836,14 @@ def download_study_images(exam_id):
         connection = psycopg2.connect(**config)
         cursor = connection.cursor()
         cursor.execute("""
-            SELECT ex.studyinstanceuid, ex.localacc,
+            SELECT nextris.available_study_for_exam(ex.guid) AS studyinstanceuid, ex.localacc,
                    COALESCE(ex.isimage, 0) = 1
                    AND ex.studyinstanceuid IS NOT NULL
                    AND ex.studyinstanceuid <> ''
                    AND EXISTS (
                        SELECT 1
-                       FROM public.study ps
-                       WHERE ps.study_iuid = ex.studyinstanceuid
+                       FROM nextris.available_pacs_study ps
+                       WHERE ps.study_iuid = nextris.available_study_for_exam(ex.guid)
                    ) AS has_images
             FROM nextris.tbuser_patient up
             INNER JOIN nextris.tbexamination ex ON ex.idpatient = up.datapatient_id
@@ -811,78 +916,37 @@ def download_study_images(exam_id):
 
 
 # ====================================================================
-# VER INFORME - Descarga del PDF del informe del paciente
+# VER INFORME - Consulta del informe del paciente en Clínica Parque
 # ====================================================================
 
 @api_blueprint.route('/patient-portal/examinations/<exam_id>/report', methods=['GET'])
 @jwt_required()
 def get_patient_report(exam_id):
     """
-    Devuelve el PDF del informe de un estudio.
-    Solo el paciente dueño del estudio puede descargarlo.
+    Devuelve el informe de Clínica Parque de un estudio.
+    Solo el paciente dueño del estudio puede consultarlo.
     """
+    from apps.services.patient_report_document import resolve_patient_report_view
+    from apps.services.report_view_service import ReportViewUnavailable
+
     try:
-        patient_user_id = get_jwt_identity()
-
-        config = get_db_config()
-        if not config:
-            return jsonify({'success': False, 'message': 'Error de configuración'}), 500
-
-        connection = psycopg2.connect(**config)
-        cursor = connection.cursor()
-
-        # Verificar que el paciente existe
-        cursor.execute("""
-            SELECT dp.guid
-            FROM nextris.tbuser_patient up
-            INNER JOIN nextris.datapatient dp ON up.datapatient_id = dp.guid
-            WHERE up.guid = %s
-        """, (patient_user_id,))
-        result = cursor.fetchone()
-        if not result:
-            cursor.close()
-            connection.close()
-            return jsonify({'success': False, 'message': 'Paciente no encontrado'}), 404
-
-        patient_data_id = result[0]
-
-        # Obtener el PDF verificando que el examen pertenece al paciente
-        cursor.execute("""
-            SELECT r.guid, ex.localacc
-            FROM nextris.tbexamination ex
-            INNER JOIN nextris.tbreport r ON r.idexamination = ex.guid
-            WHERE ex.guid = %s
-                AND ex.idpatient = %s
-                AND ex.isreported = 1
-        """, (exam_id, patient_data_id))
-        result = cursor.fetchone()
-
-        cursor.close()
-        connection.close()
-
-        if not result:
-            return jsonify({'success': False, 'message': 'Informe no encontrado'}), 404
-
-        accession_number = result[1]
-
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
-        try:
-            rendered = render_report_pdf(exam_id)
-        except ReportPdfNotAvailable:
-            return jsonify({'success': False, 'message': 'Informe PDF no disponible', 'code': 'REPORT_NOT_AVAILABLE'}), 404
-
-        response = send_file(
-            BytesIO(rendered.content),
-            mimetype='application/pdf',
-            as_attachment=request.args.get('download', '').lower() in ('1', 'true', 'yes', 'on'),
-            download_name=rendered.filename,
-            max_age=0,
-        )
-        response.headers['Cache-Control'] = 'no-store'
-        return response
-
-    except Exception as e:
-        return jsonify({'success': False, 'message': f'Error: {str(e)}'}), 500
+        options = {}
+        if 'external_report_id' in request.args:
+            options['external_report_id'] = request.args['external_report_id']
+        data = resolve_patient_report_view(exam_id, get_jwt_identity(), **options)
+        response = jsonify({'success': True, 'data': data})
+    except ReportViewUnavailable as error:
+        payload = {'success': False, 'message': str(error), 'code': error.code}
+        if error.alternatives is not None:
+            payload['alternatives'] = error.alternatives
+        response = jsonify(payload)
+        response.status_code = error.status
+    except Exception:
+        current_app.logger.exception('No se pudo abrir el informe del portal')
+        response = jsonify({'success': False, 'message': 'No se pudo abrir el informe'})
+        response.status_code = 500
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # ====================================================================
@@ -951,7 +1015,7 @@ def share_examination(exam_id):
                 f.smtp_from,
                 f.smtp_from_name,
                 f.use_tls,
-                ex.studyinstanceuid,
+                nextris.available_study_for_exam(ex.guid) AS studyinstanceuid,
                 COALESCE(ex.isimage, 0) as has_images
             FROM nextris.tbexamination ex
             LEFT JOIN nextris.datapatient dp ON ex.idpatient = dp.guid
@@ -995,17 +1059,13 @@ def share_examination(exam_id):
         study_uid = result[11]
         has_images = bool(result[12])
 
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
+        from apps.services.report_view_service import ReportViewUnavailable, resolve_report_view, report_view_text
         try:
-            rendered = render_report_pdf(exam_id)
-        except ReportPdfNotAvailable:
+            external_text = report_view_text(resolve_report_view(exam_id)['report'])
+        except ReportViewUnavailable as error:
             cursor.close()
             connection.close()
-            return jsonify({'success': False, 'message': 'Informe PDF no disponible', 'code': 'REPORT_NOT_AVAILABLE'}), 404
-        except Exception as render_error:
-            cursor.close()
-            connection.close()
-            return jsonify({'success': False, 'message': f'Error generando PDF: {render_error}'}), 500
+            return jsonify({'success': False, 'message': str(error), 'code': error.code}), error.status
 
         if not smtp_user or not smtp_password:
             cursor.close()
@@ -1035,7 +1095,7 @@ El/la paciente {patient_name} le comparte el informe médico correspondiente al 
   Estudio: {study_type}
   Número de acceso: {accession_number}
 {viewer_link}
-El informe se encuentra adjunto en formato PDF.
+{external_text}
 
 Este es un mensaje automático generado desde el portal de pacientes NextRIS.
 
@@ -1044,13 +1104,6 @@ Saludos cordiales,
         """
 
         msg.attach(MIMEText(body, 'plain'))
-
-        part = MIMEBase('application', 'octet-stream')
-        part.set_payload(rendered.content)
-
-        encoders.encode_base64(part)
-        part.add_header('Content-Disposition', f'attachment; filename={rendered.filename}')
-        msg.attach(part)
 
         server = smtplib.SMTP(smtp_server, smtp_port)
         if use_tls:

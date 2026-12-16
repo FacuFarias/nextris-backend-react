@@ -1,3 +1,4 @@
+from apps.api.permissions import require_permission
 """
 API REST para gestión de información institucional
 Endpoints para obtener y actualizar datos institucionales (nombre, dirección, logo, etc.)
@@ -118,6 +119,7 @@ def get_institutional_info(location_id=None):
 
 @api_blueprint.route('/institutional/info/<location_id>', methods=['POST', 'PUT'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_institutional_info(location_id):
     """
     Actualiza la información institucional de una ubicación

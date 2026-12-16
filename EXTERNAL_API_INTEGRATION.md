@@ -6,9 +6,10 @@
 
 Recibe un paciente, examen y reporte. El reporte se firma automáticamente; el PDF se genera bajo demanda.
 
-**URL:** `http://<IP_SERVIDOR>/api/external/receive-study`
+**URL:** `https://<SERVIDOR>/api/external/receive-study`
 
-**No requiere autenticación.**
+Las rutas de esta integración requieren `Authorization: Bearer <EXTERNAL_API_TOKEN>`.
+El token se entrega al sistema integrador y se guarda del lado servidor. Las solicitudes sin un token válido reciben `401`.
 
 ---
 
@@ -137,6 +138,7 @@ Si se proporciona, el sistema intentará vincular el estudio del PACS al examen 
 |--------|-------------|
 | 201 | Creado exitosamente |
 | 400 | Error de validación (campos faltantes) |
+| 401 | Token de integración ausente o inválido |
 | 500 | Error interno del servidor |
 
 ---
@@ -144,7 +146,8 @@ Si se proporciona, el sistema intentará vincular el estudio del PACS al examen 
 ### Ejemplo con cURL
 
 ```bash
-curl -X POST http://192.168.0.76/api/external/receive-study \
+curl -X POST "$NEXTRIS_BASE_URL/api/external/receive-study" \
+  -H "Authorization: Bearer $EXTERNAL_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "patient": {
@@ -172,9 +175,10 @@ curl -X POST http://192.168.0.76/api/external/receive-study \
 ### Ejemplo con Python (requests)
 
 ```python
+import os
 import requests
 
-url = "http://192.168.0.76/api/external/receive-study"
+url = f"{os.environ['NEXTRIS_BASE_URL']}/api/external/receive-study"
 
 payload = {
     "patient": {
@@ -196,16 +200,18 @@ payload = {
     "rad_id": "jghibaudo"
 }
 
-response = requests.post(url, json=payload)
+response = requests.post(url, json=payload, headers={
+    "Authorization": f"Bearer {os.environ['EXTERNAL_API_TOKEN']}"
+})
 print(response.json())
 ```
 
 ---
 
-### Ejemplo con JavaScript (fetch)
+### Ejemplo con Node.js (fetch)
 
 ```javascript
-const url = "http://192.168.0.76/api/external/receive-study";
+const url = `${process.env.NEXTRIS_BASE_URL}/api/external/receive-study`;
 
 const payload = {
   patient: {
@@ -229,7 +235,10 @@ const payload = {
 
 fetch(url, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${process.env.EXTERNAL_API_TOKEN}`
+  },
   body: JSON.stringify(payload)
 })
   .then(res => res.json())
@@ -254,7 +263,8 @@ Consulta el historial de llamadas a la API.
 
 **Ejemplo:**
 ```bash
-curl "http://192.168.0.76/api/external/logs?nationalcode=40222333"
+curl -H "Authorization: Bearer $EXTERNAL_API_TOKEN" \
+  "$NEXTRIS_BASE_URL/api/external/logs?nationalcode=40222333"
 ```
 
 ### GET /api/external/logs/<request_id>
@@ -263,7 +273,8 @@ Obtiene el detalle completo de una llamada específica.
 
 **Ejemplo:**
 ```bash
-curl "http://192.168.0.76/api/external/logs/3b2fd1c2-1a1e-48b5-9ddd-2ac113fd8952"
+curl -H "Authorization: Bearer $EXTERNAL_API_TOKEN" \
+  "$NEXTRIS_BASE_URL/api/external/logs/3b2fd1c2-1a1e-48b5-9ddd-2ac113fd8952"
 ```
 
 ---

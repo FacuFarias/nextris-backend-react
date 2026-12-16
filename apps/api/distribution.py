@@ -4,8 +4,7 @@ API REST para Distribución de Informes
 Endpoints para gestión y envío de informes médicos finalizados
 """
 
-from flask import request, jsonify, send_file, current_app
-from io import BytesIO
+from flask import request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import psycopg2
 from apps.api import api_blueprint
@@ -22,8 +21,6 @@ from apps.api.facility_plan_usage import (
 )
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.base import MIMEBase
-from email import encoders
 
 
 def get_db_config():
@@ -101,6 +98,7 @@ def get_smtp_fallback_from_any_facility(connection):
 
 @api_blueprint.route('/examinations/distribution', methods=['GET'])
 @jwt_required()
+@require_permission('distribution.view')
 def get_examinations_for_distribution():
     """
     Obtiene exámenes listos para distribuir (informes finalizados)
@@ -428,22 +426,14 @@ def send_report_email(exam_id):
                     }
                 }), 409
         
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
+        from apps.services.report_view_service import ReportViewUnavailable, resolve_report_view, report_view_text
         try:
-            rendered = render_report_pdf(exam_id)
-        except ReportPdfNotAvailable:
+            external_text = report_view_text(resolve_report_view(exam_id)['report'])
+        except ReportViewUnavailable as error:
             cursor.close()
             connection.close()
-            return jsonify({
-                'success': False,
-                'message': 'Informe PDF no disponible',
-                'code': 'REPORT_NOT_AVAILABLE',
-            }), 404
-        except Exception as render_error:
-            cursor.close()
-            connection.close()
-            return jsonify({'success': False, 'message': f'Error generando PDF: {render_error}'}), 500
-        
+            return jsonify({'success': False, 'message': str(error), 'code': error.code}), error.status
+
         if not smtp_user or not smtp_password:
             smtp_fallback = get_smtp_fallback_from_any_facility(connection)
             if smtp_fallback:
@@ -500,7 +490,8 @@ def send_report_email(exam_id):
 
         body_text = (
             f"Estimado/a {patient_name or 'Paciente'},\n\n"
-            "Le enviamos adjunto su informe médico en formato PDF.\n\n"
+            "Informe médico consultado en Clínica Parque:\n\n"
+            f"{external_text}\n\n"
             f"Estudio: {study_type or 'Estudio'}\n"
             f"Número de acceso: {accession_number or 'N/A'}"
             f"{viewer_text_block}\n"
@@ -530,7 +521,7 @@ def send_report_email(exam_id):
                     <tr>
                         <td style=\"padding:24px; color:#e8ebff;\">
                             <p style=\"margin:0 0 14px 0; font-size:16px; line-height:1.5;\">Estimado/a <strong>{patient_name_safe}</strong>:</p>
-                            <p style=\"margin:0 0 18px 0; font-size:15px; line-height:1.6; color:#cdd3ff;\">Le enviamos adjunto su informe médico en formato PDF.</p>
+                            <p style=\"margin:0 0 18px 0; font-size:15px; line-height:1.6; color:#cdd3ff;\">Informe médico consultado en Clínica Parque:</p>
 
                             <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" width=\"100%\" style=\"background:#11152d; border:1px solid #2b325f; border-radius:10px;\">
                                 <tr>
@@ -541,6 +532,7 @@ def send_report_email(exam_id):
                                 </tr>
                             </table>
 
+                            <pre style="white-space:pre-wrap">{html.escape(external_text)}</pre>
                             {viewer_html_block}
 
                             <p style=\"margin:24px 0 0 0; font-size:12px; color:#97a0d6; line-height:1.5;\">Este es un mensaje automático generado por NextRIS. Por favor, no responder a este correo.</p>
@@ -563,17 +555,6 @@ def send_report_email(exam_id):
         alternative_part.attach(MIMEText(body_text, 'plain', 'utf-8'))
         alternative_part.attach(MIMEText(body_html, 'html', 'utf-8'))
         msg.attach(alternative_part)
-        
-        # Adjuntar PDF
-        part = MIMEBase('application', 'octet-stream')
-        part.set_payload(rendered.content)
-        
-        encoders.encode_base64(part)
-        part.add_header(
-            'Content-Disposition',
-            f'attachment; filename= {rendered.filename}'
-        )
-        msg.attach(part)
         
         # Enviar email
         if not smtp_user or not smtp_password:
@@ -767,70 +748,14 @@ def update_examination_email(exam_id):
 @api_blueprint.route('/examinations/<exam_id>/report/view', methods=['GET'])
 @jwt_required()
 def view_examination_report(exam_id):
-    """
-    Visualiza el PDF del informe de un examen en el navegador
-    
-    Path:
-    - exam_id: GUID del examen
-    
-    Returns:
-    - Archivo PDF del reporte para visualizar en el navegador
-    """
-    try:
-        config = get_db_config()
-        if not config:
-            return jsonify({
-                'success': False,
-                'message': 'Error de configuración de base de datos'
-            }), 500
-        
-        connection = psycopg2.connect(**config)
-        cursor = connection.cursor()
-        
-        # El PDF se renderiza bajo demanda desde el reporte vigente.
-        query = """
-            SELECT r.guid
-            FROM nextris.tbreport r
-            INNER JOIN nextris.tbexamination e ON r.idexamination = e.guid
-            WHERE e.guid = %s
-        """
-        cursor.execute(query, (exam_id,))
-        result = cursor.fetchone()
-        
-        cursor.close()
-        connection.close()
-        
-        if not result or not result[0]:
-            return jsonify({
-                'success': False,
-                'message': 'Informe PDF no disponible para este examen'
-            }), 404
-
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
-        try:
-            rendered = render_report_pdf(exam_id)
-        except ReportPdfNotAvailable:
-            return jsonify({'success': False, 'message': 'Informe PDF no disponible', 'code': 'REPORT_NOT_AVAILABLE'}), 404
-
-        response = send_file(
-            BytesIO(rendered.content),
-            as_attachment=request.args.get('download', '').lower() in ('1', 'true', 'yes', 'on'),
-            download_name=rendered.filename,
-            mimetype='application/pdf',
-            max_age=0,
-        )
-        response.headers['Cache-Control'] = 'no-store'
-        return response
-        
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'message': f'Error: {str(e)}'
-        }), 500
+    """Read the report from Clínica Parque."""
+    from apps.services.report_view_service import report_view_response
+    return report_view_response(exam_id)
 
 
 @api_blueprint.route('/examinations/<exam_id>/dicom-viewer', methods=['GET'])
 @jwt_required()
+@require_permission('images.view')
 def get_dicom_viewer_info(exam_id):
     """
     Obtiene la información necesaria para abrir el visor DICOM
@@ -1172,38 +1097,32 @@ def send_report_whatsapp(exam_id):
                 }
             }), 500
 
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
+        from apps.services.report_view_service import ReportViewUnavailable, resolve_report_view, report_view_text
         try:
-            rendered = render_report_pdf(exam_id)
-        except ReportPdfNotAvailable:
+            external_text = report_view_text(resolve_report_view(exam_id)['report'])
+        except ReportViewUnavailable as error:
             cursor.close()
             connection.close()
-            return jsonify({
-                'success': False,
-                'message': 'Informe PDF no disponible',
-                'code': 'REPORT_NOT_AVAILABLE',
-            }), 404
-        except Exception as render_error:
-            cursor.close()
-            connection.close()
-            return jsonify({'success': False, 'message': f'Error generando PDF: {render_error}'}), 500
+            return jsonify({'success': False, 'message': str(error), 'code': error.code}), error.status
 
         # Construir caption del documento
         caption = (
             f"Estimado/a {patient_name},\n\n"
-            f"Adjunto el informe médico correspondiente al estudio: {study_type}\n"
+            f"Informe médico correspondiente al estudio: {study_type}\n"
             f"Número de acceso: {accession_number}\n\n"
             f"Este es un mensaje automático.\n"
             f"- {sender_name}"
         )
 
-        document_filename = rendered.filename
-
-        # Enviar documento PDF por WhatsApp
-        success, message = send_whatsapp_document(
-            wa_api_url, wa_api_token, wa_phone_number_id,
-            clean_phone, rendered.content, caption, document_filename
-        )
+        # Preserve long reports across text messages instead of truncating them.
+        report_message = f"{caption}\n\n{external_text}"
+        for offset in range(0, len(report_message), 3500):
+            success, message = send_whatsapp_text(
+                wa_api_url, wa_api_token, wa_phone_number_id,
+                clean_phone, report_message[offset:offset + 3500]
+            )
+            if not success:
+                break
 
         if not success:
             cursor.close()

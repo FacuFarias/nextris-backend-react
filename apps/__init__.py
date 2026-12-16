@@ -5,7 +5,7 @@ Copyright (c) 2019 - present AppSeed.us
 
 import os
 
-from flask import Flask
+from flask import Flask, request
 from flask_login import LoginManager
 from flask_sqlalchemy import SQLAlchemy
 from flask_jwt_extended import JWTManager
@@ -15,6 +15,19 @@ from importlib import import_module
 db = SQLAlchemy()
 login_manager = LoginManager()
 jwt = JWTManager()
+
+
+def setup_request_socket_timeout(app):
+    """Limit socket I/O inactivity, not total request execution time.
+
+    Headers are already parsed when Flask runs this hook. This covers body
+    reads and response writes, but not SQL queries or outbound requests.
+    """
+    @app.before_request
+    def _set_request_socket_timeout():
+        sock = request.environ.get('gunicorn.socket')
+        if sock is not None:
+            sock.settimeout(60)
 
 
 def register_extensions(app):
@@ -219,6 +232,7 @@ def configure_database(app):
 def create_app(config):
     app = Flask(__name__)
     app.config.from_object(config)
+    setup_request_socket_timeout(app)
 
     enable_legacy_ui = app.config.get('ENABLE_LEGACY_UI', False)
 

@@ -191,3 +191,18 @@ def normalize_report_payload(
 def fields_are_complete(fields: Mapping[str, Any]) -> bool:
     """Signing/import validation shared by modern and legacy report routes."""
     return all(has_value(fields.get(key)) for key in ("study_reason", "content", "conclusion"))
+
+
+def remove_indicative_brackets(fields: Mapping[str, Any]) -> dict[str, str]:
+    """Remove template brackets from report text when signing, keeping HTML."""
+    cleaned = {}
+    for key in ('study_reason', 'content', 'conclusion'):
+        # Preserve markup and attributes; only visible text loses delimiters.
+        parts = re.split(r'(<[A-Za-z/!][^>]*>)', _value(fields.get(key)))
+        for index in range(0, len(parts), 2):
+            parts[index] = re.sub(
+                r'\[|\]|&#0*(?:91|93);?|&#x0*(?:5b|5d);?|&(?:lbrack|rbrack|lsqb|rsqb);',
+                '', parts[index], flags=re.I,
+            )
+        cleaned[key] = ''.join(parts)
+    return cleaned

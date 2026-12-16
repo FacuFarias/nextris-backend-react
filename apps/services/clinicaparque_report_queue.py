@@ -4,6 +4,7 @@ The queue lives in PostgreSQL so it is safe to use with multiple Gunicorn
 workers and survives an application restart.
 """
 
+import json
 import threading
 import time
 import uuid
@@ -45,6 +46,8 @@ def ensure_report_queue_table(connection):
             )
             """
         )
+        cursor.execute("ALTER TABLE nextris.clinicaparque_report_queue ADD COLUMN IF NOT EXISTS paused_at TIMESTAMP WITHOUT TIME ZONE")
+        cursor.execute("ALTER TABLE nextris.clinicaparque_report_queue ADD COLUMN IF NOT EXISTS report_payload JSONB")
         cursor.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_cp_report_queue_pending
@@ -107,6 +110,9 @@ def enqueue_report_send(exam_id, connection=None):
             ensure_report_queue_table(connection)
         # ensure_report_queue_table commits its DDL. The caller's transaction
         # is intentionally restarted before the queue row is written.
+        from apps.api.clinicaparque import _send_report_to_external
+        preview = _send_report_to_external(str(exam_id), connection=connection, preview_only=True)
+        report_payload = json.dumps(preview.get('payload')) if preview.get('payload') else None
         delay_minutes = _get_delay_minutes(connection)
         scheduled_at = datetime.now() + timedelta(minutes=delay_minutes)
         cursor = connection.cursor()
@@ -115,7 +121,7 @@ def enqueue_report_send(exam_id, connection=None):
                 """
                 SELECT id
                 FROM nextris.clinicaparque_report_queue
-                WHERE exam_id = %s AND status IN ('pending', 'processing')
+                WHERE exam_id = %s AND status IN ('pending', 'processing', 'paused')
                 FOR UPDATE
                 """,
                 (str(exam_id),),
@@ -126,14 +132,16 @@ def enqueue_report_send(exam_id, connection=None):
                     """
                     UPDATE nextris.clinicaparque_report_queue
                     SET scheduled_at = %s,
-                        status = 'pending',
+                        report_payload = %s::jsonb,
+                        status = CASE WHEN status = 'paused' THEN 'paused' ELSE 'pending' END,
+                        paused_at = CASE WHEN status = 'paused' THEN NOW() ELSE NULL END,
                         attempts = 0,
                         last_error = NULL,
                         locked_at = NULL,
                         sent_at = NULL
                     WHERE id = %s
                     """,
-                    (scheduled_at, existing[0]),
+                    (scheduled_at, report_payload, existing[0]),
                 )
                 queue_id = existing[0]
             else:
@@ -141,10 +149,10 @@ def enqueue_report_send(exam_id, connection=None):
                 cursor.execute(
                     """
                     INSERT INTO nextris.clinicaparque_report_queue
-                        (id, exam_id, scheduled_at)
-                    VALUES (%s, %s, %s)
+                        (id, exam_id, scheduled_at, report_payload)
+                    VALUES (%s, %s, %s, %s::jsonb)
                     """,
-                    (queue_id, str(exam_id), scheduled_at),
+                    (queue_id, str(exam_id), scheduled_at, report_payload),
                 )
             if owns_connection:
                 connection.commit()
@@ -191,7 +199,7 @@ def _claim_next(connection):
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
-            RETURNING queue.id, queue.exam_id
+            RETURNING queue.id, queue.exam_id, queue.report_payload
             """
         )
         row = cursor.fetchone()
@@ -240,15 +248,119 @@ def _process_one():
         if not row:
             return False
 
-        queue_id, exam_id = row
+        queue_id, exam_id, report_payload = row
         try:
             from apps.api.clinicaparque import _send_report_to_external
 
-            result = _send_report_to_external(str(exam_id))
+            result = _send_report_to_external(str(exam_id), execution_source='timer', queue_id=str(queue_id), payload_override=report_payload)
             _finish(connection, queue_id, bool(result.get('success')), result.get('error'))
         except Exception as error:
             _finish(connection, queue_id, False, error)
         return True
+    finally:
+        connection.close()
+
+
+def send_queued_report_now(queue_id, version="latest"):
+    """Claim the delivery atomically so the timer cannot send it as well."""
+    if version not in ('same', 'latest'):
+        raise ValueError('Versión de reporte inválida')
+    connection = psycopg2.connect(**_db_config())
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                """
+                UPDATE nextris.clinicaparque_report_queue
+                SET status = 'processing', attempts = 1, locked_at = NOW(), paused_at = NULL,
+                    report_payload = CASE WHEN %s = 'latest' THEN NULL ELSE report_payload END
+                WHERE id = %s AND status IN ('pending', 'failed', 'cancelled', 'paused')
+                  AND (%s = 'latest' OR report_payload IS NOT NULL)
+                RETURNING exam_id, report_payload
+                """,
+                (version, str(queue_id), version),
+            )
+            row = cursor.fetchone()
+            connection.commit()
+        finally:
+            cursor.close()
+        if not row:
+            return None
+        try:
+            from apps.api.clinicaparque import _send_report_to_external
+
+            result = _send_report_to_external(str(row[0]), payload_override=row[1] if version == 'same' else None, queue_id=str(queue_id))
+        except Exception as error:
+            _finish(connection, str(queue_id), False, error)
+            raise
+        _finish(connection, str(queue_id), bool(result.get('success')), result.get('error'))
+        return result
+    finally:
+        connection.close()
+
+
+def cancel_queued_report(queue_id):
+    """Cancel only an unclaimed delivery; an in-flight send cannot be stopped."""
+    connection = psycopg2.connect(**_db_config())
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute("SELECT exam_id, report_payload FROM nextris.clinicaparque_report_queue WHERE id = %s AND status IN ('pending', 'failed', 'paused') FOR UPDATE", (str(queue_id),))
+            row = cursor.fetchone()
+            if row and not row[1]:
+                from apps.api.clinicaparque import _send_report_to_external
+                preview = _send_report_to_external(str(row[0]), connection=connection, preview_only=True)
+                if preview.get('payload'):
+                    cursor.execute("UPDATE nextris.clinicaparque_report_queue SET report_payload = %s::jsonb WHERE id = %s", (json.dumps(preview['payload']), str(queue_id)))
+            cursor.execute(
+                """
+                UPDATE nextris.clinicaparque_report_queue
+                SET status = 'cancelled', locked_at = NULL
+                WHERE id = %s AND status IN ('pending', 'failed', 'paused')
+                RETURNING id
+                """,
+                (str(queue_id),),
+            )
+            cancelled = cursor.fetchone() is not None
+            connection.commit()
+            return cancelled
+        finally:
+            cursor.close()
+    finally:
+        connection.close()
+
+
+def set_queued_report_paused(queue_id, paused):
+    """Freeze/resume the remaining delay atomically against worker claims."""
+    connection = psycopg2.connect(**_db_config())
+    try:
+        cursor = connection.cursor()
+        try:
+            if paused:
+                cursor.execute(
+                    """
+                    UPDATE nextris.clinicaparque_report_queue
+                    SET status = 'paused', paused_at = NOW(), locked_at = NULL
+                    WHERE id = %s AND status = 'pending'
+                    RETURNING id
+                    """, (str(queue_id),),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE nextris.clinicaparque_report_queue
+                    SET status = 'pending',
+                        scheduled_at = NOW() + GREATEST(scheduled_at - paused_at, INTERVAL '0 seconds'),
+                        paused_at = NULL
+                    WHERE id = %s AND status = 'paused'
+                    RETURNING id
+                    """, (str(queue_id),),
+                )
+            changed = cursor.fetchone() is not None
+            connection.commit()
+            return changed
+        finally:
+            cursor.close()
     finally:
         connection.close()
 

@@ -148,7 +148,7 @@ def _save_uploaded_image(file_storage, prefix, max_bytes, subfolder):
     return unique_name
 
 
-def _send_code_email(to_email, code):
+def _send_code_email(to_email, code, smtp_config=None):
     env_smtp_server = os.environ.get('SMTP_SERVER', 'smtp.gmail.com')
     env_smtp_port_raw = os.environ.get('SMTP_PORT', '587')
     env_smtp_user = os.environ.get('SMTP_USER')
@@ -156,6 +156,7 @@ def _send_code_email(to_email, code):
     env_smtp_from = os.environ.get('SMTP_FROM')
     env_smtp_from_name = os.environ.get('SMTP_FROM_NAME', 'NextRIS')
     resend_api_key = os.environ.get('RESEND_API_KEY')
+    resend_from = os.environ.get('RESEND_FROM_EMAIL') or env_smtp_from
 
     def _safe_port(value, default=587):
         try:
@@ -170,6 +171,14 @@ def _send_code_email(to_email, code):
     smtp_from = env_smtp_from or smtp_user
     smtp_from_name = env_smtp_from_name
     use_tls = True
+    if smtp_config:
+        smtp_server = smtp_config.get('smtp_server') or smtp_server
+        smtp_port = _safe_port(smtp_config.get('smtp_port'), smtp_port)
+        smtp_user = smtp_config.get('smtp_user') or smtp_user
+        smtp_password = smtp_config.get('smtp_password') or smtp_password
+        smtp_from = smtp_config.get('smtp_from') or smtp_user
+        smtp_from_name = smtp_config.get('smtp_from_name') or smtp_from_name
+        use_tls = smtp_config.get('use_tls') is not False
 
     body_text = (
         f"Su código de verificación NextRIS es: {code}\n\n"
@@ -215,7 +224,9 @@ def _send_code_email(to_email, code):
 </body>
 </html>"""
 
-    if resend_api_key and env_smtp_from:
+    if resend_api_key:
+        if not resend_from:
+            raise RuntimeError('Configure RESEND_FROM_EMAIL con un remitente verificado en Resend')
         response = requests.post(
             'https://api.resend.com/emails',
             headers={
@@ -223,7 +234,7 @@ def _send_code_email(to_email, code):
                 'Content-Type': 'application/json',
             },
             json={
-                'from': env_smtp_from,
+                'from': resend_from,
                 'to': [to_email],
                 'subject': 'Código de verificación - NextRIS',
                 'html': body_html,
@@ -456,13 +467,16 @@ def impersonation_targets():
 @jwt_required()
 @require_admin_permission('users.impersonate')
 def impersonate_user():
-    """Termina la sesión actual y emite una sesión del usuario seleccionado."""
+    """Termina la sesión actual y emite una sesión del personal o paciente."""
     access_claims = get_jwt()
     if access_claims.get('impersonation_id'):
         return jsonify({'success': False, 'message': 'No se permite cambiar de usuario durante una sesión asumida'}), 403
 
     body = request.get_json(silent=True) or {}
     target_id = str(body.get('target_user_id') or '').strip()
+    target_kind = body.get('target_type', 'staff')
+    if target_kind not in ('staff', 'patient'):
+        return jsonify({'success': False, 'message': 'Tipo de cuenta no válido'}), 400
     refresh_token = body.get('refresh_token')
     if not target_id or not isinstance(refresh_token, str):
         return jsonify({'success': False, 'message': 'Se requieren el usuario y el token de renovación actuales'}), 400
@@ -482,15 +496,43 @@ def impersonate_user():
             or is_token_revoked(refresh_claims)):
         return jsonify({'success': False, 'message': 'El token de renovación no pertenece a la sesión actual'}), 401
 
-    target = Users.query.filter_by(id=target_id, is_active=1).first()
-    if not target:
-        return jsonify({'success': False, 'message': 'Usuario del personal no encontrado o inactivo'}), 404
     actor = Users.query.filter_by(id=actor_id, is_active=1).first()
     if not actor:
         return jsonify({'success': False, 'message': 'Administrador no encontrado o inactivo'}), 403
 
+    if target_kind == 'patient':
+        connection = None
+        try:
+            connection = psycopg2.connect(**_get_db_config())
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT up.guid, up.username, dp.name, dp.surname, dp.email, up.firstlogin
+                    FROM nextris.tbuser_patient up
+                    JOIN nextris.datapatient dp ON dp.guid = up.datapatient_id
+                    WHERE up.guid = %s
+                      AND LOWER(up.status::text) IN ('active', '1', 'true', 'activo')
+                    """,
+                    (target_id,),
+                )
+                patient = cursor.fetchone()
+            if not patient:
+                return jsonify({'success': False, 'message': 'Cuenta del paciente no encontrada o inactiva'}), 404
+            guid, username, name, surname, email, first_login = patient
+            target = PatientUser(guid, username, name, surname, email, True, first_login)
+        except Exception as error:
+            print(f'[IMPERSONATION] No se pudo consultar la cuenta del paciente: {error}')
+            return jsonify({'success': False, 'message': 'No se pudo consultar la cuenta del paciente'}), 500
+        finally:
+            if connection:
+                connection.close()
+    else:
+        target = Users.query.filter_by(id=target_id, is_active=1).first()
+        if not target:
+            return jsonify({'success': False, 'message': 'Usuario del personal no encontrado o inactivo'}), 404
+
     impersonation_id = str(uuid.uuid4())
-    target_type = target.user_type
+    target_type = 'patient' if target_kind == 'patient' else target.user_type
     target_user_data = {
         'id': target.id,
         'username': target.username,
@@ -500,7 +542,7 @@ def impersonate_user():
         'user_type': target_type,
         'role_id': target.role_id,
         'role_name': target_type.lower(),
-        'permissions': get_user_permission_codes(target.id, include_role_permissions=True),
+        'permissions': [] if target_kind == 'patient' else get_user_permission_codes(target.id, include_role_permissions=True),
         'requires_password_change': bool(target.first_login),
         'impersonation': {
             'actor_id': actor.id,
@@ -845,6 +887,14 @@ def change_password_first_login():
         cursor = connection.cursor()
 
         if user_type == 'patient':
+            from apps.services.patient_email_verification import require_password_change_email, VerificationError
+            try:
+                require_password_change_email(cursor, user_id)
+            except VerificationError as exc:
+                connection.rollback()
+                cursor.close()
+                connection.close()
+                return jsonify(success=False, message=str(exc)), exc.status
             cursor.execute(
                 """
                 UPDATE nextris.tbuser_patient

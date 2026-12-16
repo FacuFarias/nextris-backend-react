@@ -42,7 +42,11 @@ def unprocessable_error(error):
 
 # Importar rutas DICOM
 from apps.api import dicom_routes
+from apps.api import image_deletions
 
 
 # Importar las rutas después de crear el blueprint para evitar imports circulares
 from apps.api import auth, patients, studies, clinicaparque, admin, appointments, institutional, medical, reports, config, general, execution, admissions, images, transcription, distribution, patient_portal, templates, filter_presets, hanging_protocols, tags, nexi, analytics, external
+
+from apps.api import presentation_states
+from apps.api import cp_other_doctors

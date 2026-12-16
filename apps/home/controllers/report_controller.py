@@ -5,6 +5,7 @@ Migrado masivamente desde routes.py para reducir el archivo principal
 
 from flask import Blueprint, request, jsonify, send_file, session, redirect
 from flask_login import current_user
+from flask_jwt_extended import jwt_required
 import os
 import uuid
 import shutil
@@ -24,6 +25,7 @@ from apps.services.report_fields import (
     fields_are_complete,
     legacy_aliases,
     normalize_report_payload,
+    remove_indicative_brackets,
 )
 
 # Importar funciones para firmas digitales
@@ -226,393 +228,9 @@ def _draw_share_qr_page(c, share_url, width, height):
     c.linkURL(share_url, (url_x, height - 352, url_x + url_width, height - 340), thickness=0)
 
 def generate_report_pdf_with_signature(report_id, pdf_filename=None):
-    """
-    Genera un PDF completo del reporte con firma digital.
-    
-    Args:
-        report_id: ID del reporte/examen
-        pdf_filename: Nombre personalizado del archivo PDF (opcional)
-    """
-    print(f"[PDF_GEN] Iniciando generación de PDF para report_id: {report_id}")
-    print(f"[PDF_GEN] pdf_filename: {pdf_filename}")
-    
-    try:
-        from reportlab.pdfgen import canvas
-        from reportlab.lib.pagesizes import letter
-        from reportlab.lib.units import inch
-        import psycopg2
-
-        # Raíz del proyecto nextris-dev-react (independiente del cwd del servicio)
-        app_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-        
-        # Configuración de base de datos
-        config = ConfigService.get_db_config()
-        
-        # Conectar a la base de datos
-        connection = psycopg2.connect(**config)
-        cursor = connection.cursor()
-        
-        # Consulta para obtener datos del reporte incluyendo iduser
-        query = """
-            WITH selected_report AS (
-                SELECT rep.*
-                FROM nextris.tbreport rep
-                WHERE rep.IdExamination = %s
-                ORDER BY
-                    CASE
-                        WHEN COALESCE(NULLIF(BTRIM(rep.study_reason), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.content), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.conclusion), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.Findings), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.Techniques), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.Impressions), ''), '') <> ''
-                          OR COALESCE(NULLIF(BTRIM(rep.Conclusions), ''), '') <> ''
-                        THEN 0 ELSE 1
-                    END,
-                    COALESCE(rep.WasSaved, FALSE) DESC,
-                    rep.Date DESC NULLS LAST,
-                    rep.Guid DESC
-                LIMIT 1
-            )
-                 SELECT p.Surname, p.Name, st.Description, rep.Date,
-                     COALESCE(NULLIF(u_ref.username, ''), tbex.idreferringphysician::text) AS referring_physician_name,
-                   tbex.clinicalquestion, tbex.history,
-                   rep.study_reason, rep.content, rep.conclusion,
-                   rep.Findings, rep.Techniques, rep.Impressions, rep.Conclusions, rep.iduser,
-                   COALESCE(tbex.IsReported, 0) AS is_reported
-            FROM selected_report rep
-            LEFT JOIN nextris.tbexamination tbex ON tbex.Guid = rep.IdExamination
-            LEFT JOIN nextris.isstudytype st ON tbex.studytype_id = st.Guid
-            LEFT JOIN nextris.datapatient p ON p.guid = COALESCE(rep.IdPatient, tbex.IdPatient)
-                 LEFT JOIN nextris.tbuser u_ref ON u_ref.guid = tbex.idreferringphysician
-        """
-        
-        print(f"[PDF_GEN] Ejecutando query para obtener datos del reporte...")
-        cursor.execute(query, (report_id,))
-        data = cursor.fetchone()
-        print(f"[PDF_GEN] Resultado de query: {data is not None}")
-
-        if not data:
-            print(f"[ERROR] No se encontraron datos para el reporte: {report_id}")
-            cursor.close()
-            connection.close()
-            return None
-
-        (
-            surname, name, examen, fecha, refmed, clinical_question, history,
-            study_reason, content, conclusion,
-            legacy_findings, legacy_techniques, legacy_impressions, legacy_conclusions,
-            userid, is_reported,
-        ) = data
-        if not bool(is_reported):
-            cursor.close()
-            connection.close()
-            return None
-
-        # El QR se crea en la misma transacción/conexión que genera el PDF. El
-        # token plano vive únicamente en memoria durante esta operación; la BD
-        # conserva exclusivamente su hash.
-        share_data = None
-        try:
-            from apps.api.viewer_share_service import get_or_create_active_for_exam
-            share_data = get_or_create_active_for_exam(report_id, created_by=userid, connection=connection)
-            # El enlace del QR debe quedar persistido aunque una consulta
-            # opcional posterior del encabezado falle para este estudio.
-            connection.commit()
-        except Exception as share_error:
-            print(f"[PDF_GEN] No se pudo crear enlace QR de imágenes: {share_error}")
-
-        fields = canonical_fields_from_row(
-            study_reason, content, conclusion,
-            legacy_findings=legacy_findings,
-            legacy_impressions=legacy_impressions,
-            legacy_technique=legacy_techniques,
-            legacy_conclusion=legacy_conclusions,
-            reason_fallback=clinical_question or history,
-        )
-        study_reason = _normalize_report_text_for_pdf(fields['study_reason'])
-        content = _normalize_report_text_for_pdf(fields['content'])
-        conclusion = _normalize_report_text_for_pdf(fields['conclusion'])
-
-        pdf_stream = BytesIO()
-        c = canvas.Canvas(pdf_stream, pagesize=letter)
-        width, height = letter
-
-        # Obtener datos institucionales (prioridad: ubicación del examen).
-        # Se dejan vacíos inicialmente para que los datos de ubicación,
-        # facility o institución general puedan completar cada campo.
-        nombre_inst = ''
-        direccion_inst = ''
-        telefono_inst = ''
-        mail_inst = ''
-        logo_path_db = None
-
-        inst_by_location_query = """
-            SELECT loc.name, loc.address, loc.phone, loc.mail, loc.logo_path, loc.facility_id
-            FROM nextris.tbexamination ex
-            LEFT JOIN nextris.isequipment eq ON eq.guid = ex.idequipment
-            LEFT JOIN nextris.tblocation loc ON loc.guid = COALESCE(ex.location_id, eq.location_id)
-            WHERE ex.guid = %s
-            LIMIT 1
-        """
-
-        inst_fallback = None
-        facility_fallback = None
-
-        institution_savepoint = f"pdf_institution_{uuid.uuid4().hex[:8]}"
-        cursor.execute(f"SAVEPOINT {institution_savepoint}")
-        try:
-            cursor.execute(inst_by_location_query, (report_id,))
-            inst_location = cursor.fetchone()
-
-            # Algunos estudios antiguos no tienen location_id ni equipo
-            # asociado. Si existe una única ubicación activa configurada, se
-            # usa como identidad institucional (actualmente Clínica Parque).
-            if not inst_location or not any(inst_location[:5]):
-                cursor.execute(
-                    """
-                    SELECT name, address, phone, mail, logo_path, facility_id
-                    FROM nextris.tblocation
-                    WHERE LOWER(COALESCE(status, 'active')) = 'active'
-                      AND (
-                          SELECT COUNT(*)
-                          FROM nextris.tblocation
-                          WHERE LOWER(COALESCE(status, 'active')) = 'active'
-                      ) = 1
-                    LIMIT 1
-                    """
-                )
-                inst_location = cursor.fetchone()
-
-            if inst_location:
-                nombre_inst = inst_location[0] or nombre_inst
-                direccion_inst = inst_location[1] or direccion_inst
-                telefono_inst = inst_location[2] or telefono_inst
-                mail_inst = inst_location[3] or mail_inst
-                logo_path_db = inst_location[4] or logo_path_db
-
-                facility_id = inst_location[5]
-                if facility_id:
-                    try:
-                        cursor.execute(
-                            "SELECT name, email FROM nextris.tbfacility WHERE guid = %s LIMIT 1",
-                            (facility_id,),
-                        )
-                        facility_fallback = cursor.fetchone()
-                    except Exception as facility_error:
-                        # La tabla es opcional y no existe en algunas
-                        # instalaciones. Limpiar solo este fallo evita dejar
-                        # abortada la transacción que contiene el enlace QR.
-                        cursor.execute(f"ROLLBACK TO SAVEPOINT {institution_savepoint}")
-                        print(f"[WARNING] No se pudieron cargar datos de facility fallback: {facility_error}")
-        except Exception as inst_error:
-            cursor.execute(f"ROLLBACK TO SAVEPOINT {institution_savepoint}")
-            print(f"[WARNING] No se pudieron cargar datos de location para encabezado PDF: {inst_error}")
-        finally:
-            cursor.execute(f"RELEASE SAVEPOINT {institution_savepoint}")
-
-        # Fallback legacy opcional: en algunos entornos esta tabla no existe.
-        facility_savepoint = f"pdf_facility_{uuid.uuid4().hex[:8]}"
-        cursor.execute(f"SAVEPOINT {facility_savepoint}")
-        try:
-            cursor.execute("SELECT name, address, phone, mail, logo_path FROM nextris.isbasicinformation ORDER BY guid ASC LIMIT 1")
-            inst_fallback = cursor.fetchone()
-        except Exception:
-            cursor.execute(f"ROLLBACK TO SAVEPOINT {facility_savepoint}")
-            inst_fallback = None
-        finally:
-            cursor.execute(f"RELEASE SAVEPOINT {facility_savepoint}")
-
-        if facility_fallback:
-            nombre_inst = nombre_inst or facility_fallback[0] or ''
-            mail_inst = mail_inst or facility_fallback[1] or ''
-
-        if inst_fallback:
-            # La configuración institucional global es la identidad oficial
-            # del informe (por ejemplo, Clínica Parque). La ubicación solo
-            # completa campos que no estén configurados globalmente.
-            nombre_inst = inst_fallback[0] or nombre_inst
-            direccion_inst = inst_fallback[1] or direccion_inst
-            telefono_inst = inst_fallback[2] or telefono_inst
-            mail_inst = inst_fallback[3] or mail_inst
-            logo_path_db = inst_fallback[4] or logo_path_db
-
-        if not nombre_inst:
-            print("[WARNING] No hay datos en nextris.isbasicinformation para el encabezado institucional")
-
-        # Añadir logo si existe
-        logo_to_use = _resolve_pdf_asset_path(logo_path_db, app_root)
-        if not logo_to_use:
-            logo_to_use = _resolve_pdf_asset_path('apps/static/assets/img/icono.jpg', app_root)
-        try:
-            if logo_to_use:
-                from reportlab.lib.utils import ImageReader
-
-                image_reader = ImageReader(logo_to_use)
-                img_width, img_height = image_reader.getSize()
-
-                max_logo_width = 140
-                max_logo_height = 90
-                scale = min(max_logo_width / float(img_width), max_logo_height / float(img_height))
-                draw_width = float(img_width) * scale
-                draw_height = float(img_height) * scale
-
-                logo_x = 50
-                logo_box_top = height - 40
-                logo_y = logo_box_top - draw_height
-
-                c.drawImage(
-                    logo_to_use,
-                    logo_x,
-                    logo_y,
-                    width=draw_width,
-                    height=draw_height,
-                    preserveAspectRatio=True,
-                    mask='auto'
-                )
-            else:
-                print("[PDF_GEN] No se encontró logo institucional ni logo por defecto")
-        except Exception as e:
-            print(f"No se pudo cargar el logo: {e}")
-
-        # Encabezado institucional
-        c.setFont("Helvetica-Bold", 16)
-        c.drawString(200, height - 50, nombre_inst)
-        c.setFont("Helvetica", 12)
-        c.drawString(200, height - 70, direccion_inst)
-        c.drawString(200, height - 90, f"Tel: {telefono_inst}")
-        c.drawString(200, height - 110, f"Mail: {mail_inst}")
-
-        # Información del examen
-        c.setFont("Helvetica-Bold", 14)
-        c.drawString(50, height - 150, f"Exámen: {examen or 'N/A'}")
-        
-        c.setFont("Helvetica", 12)
-        c.drawString(50, height - 180, f"Paciente: {name or ''}, {surname or ''}")
-        c.drawString(50, height - 200, f"Fecha: {fecha or 'N/A'}")
-        c.drawString(50, height - 220, f"Médico Referente: {refmed or 'No proporcionado'}")
-
-        # Contenido del reporte
-        y_position = height - 260
-        
-        sections = [
-            ("Razón del estudio:", study_reason or ""),
-            ("Contenido:", content or ""),
-            ("Conclusión:", conclusion or "")
-        ]
-
-        for title, content in sections:
-            y_position = draw_text_section(c, title, content, y_position, width - 50)
-
-        # ===== AGREGAR FIRMA DIGITAL =====
-        if userid:
-            signature_data = get_user_signature_data(userid)
-            if not signature_data:
-                signer = DatabaseService.execute_query(
-                    "SELECT name, surname FROM nextris.tbuser WHERE guid=%s",
-                    (userid,),
-                    fetch_one=True,
-                )
-                if signer:
-                    signature_data = {
-                        'aclaracion_firma': ' '.join(
-                            part for part in (signer[0], signer[1]) if part
-                        ).strip(),
-                        'matricula_nacional': None,
-                        'firma_digital': None,
-                        'firma_habilitada': False,
-                        'firma_path': None,
-                    }
-            if signature_data and signature_data['firma_digital']:
-                print(f"[INFO] Agregando firma del médico: {signature_data['aclaracion_firma']}")
-                
-                # Asegurar que hay espacio suficiente para la firma
-                if y_position < 150:
-                    c.showPage()
-                    y_position = height - 50
-                
-                firma_path = signature_data['firma_path']
-                
-                try:
-                    if os.path.exists(firma_path):
-                        # Línea separadora
-                        c.line(50, y_position - 20, width - 50, y_position - 20)
-                        y_position -= 50
-                        
-                        # Imagen de la firma
-                        signature_width = 120
-                        signature_height = 60
-                        c.drawImage(firma_path, 50, y_position - signature_height, 
-                                  width=signature_width, height=signature_height, 
-                                  preserveAspectRatio=True, mask='auto')
-                        
-                        # Datos del médico
-                        c.setFont("Helvetica", 10)
-                        c.drawString(signature_width + 70, y_position - 20, 
-                                   f"Dr. {signature_data['aclaracion_firma']}")
-                        c.drawString(signature_width + 70, y_position - 35, 
-                                   f"M.N.: {signature_data['matricula_nacional']}")
-                        c.drawString(signature_width + 70, y_position - 50, "Firma Digital")
-                        
-                        print("[SUCCESS] Firma agregada correctamente al PDF")
-                    else:
-                        print(f"[WARNING] Archivo de firma no encontrado: {firma_path}")
-                        # Solo texto sin imagen
-                        c.setFont("Helvetica", 10)
-                        c.drawString(50, y_position - 30, f"Dr. {signature_data['aclaracion_firma']}")
-                        c.drawString(50, y_position - 45, f"M.N.: {signature_data['matricula_nacional']}")
-                        
-                except Exception as e:
-                    print(f"[ERROR] Error al agregar firma: {e}")
-                    # Fallback: solo texto
-                    c.setFont("Helvetica", 10)
-                    c.drawString(50, y_position - 30, f"Dr. {signature_data['aclaracion_firma']}")
-                    c.drawString(50, y_position - 45, f"M.N.: {signature_data['matricula_nacional']}")
-            else:
-                print(f"[INFO] No se encontró firma habilitada para el usuario: {userid}")
-                if signature_data and signature_data.get('aclaracion_firma'):
-                    if y_position < 110:
-                        c.showPage()
-                        y_position = height - 50
-                    c.line(50, y_position - 20, width - 50, y_position - 20)
-                    c.setFont("Helvetica-Bold", 10)
-                    c.drawString(50, y_position - 40, "Médico firmante:")
-                    c.setFont("Helvetica", 10)
-                    c.drawString(50, y_position - 58, f"Dr. {signature_data['aclaracion_firma']}")
-                    if signature_data.get('matricula_nacional'):
-                        c.drawString(50, y_position - 73, f"M.N.: {signature_data['matricula_nacional']}")
-                    c.setFont("Helvetica-Oblique", 9)
-                    c.drawString(50, y_position - 88, "Firma digital no configurada")
-
-        # El QR debe quedar siempre al final del informe, después del contenido
-        # y de la firma. Se usa una página final dedicada para que nunca quede
-        # mezclado con el encabezado ni se solape con texto variable.
-        if share_data and share_data.get('share_url'):
-            try:
-                c.showPage()
-                _draw_share_qr_page(c, share_data['share_url'], width, height)
-            except Exception as qr_error:
-                print(f"[PDF_GEN] No se pudo dibujar el QR: {qr_error}")
-
-        c.save()
-        pdf_bytes = pdf_stream.getvalue()
-        pdf_stream.close()
-
-        # Persistir el enlace que corresponde al QR generado en este PDF.
-        connection.commit()
-        
-        # Cerrar conexión
-        cursor.close()
-        connection.close()
-        
-        print(f"[SUCCESS] PDF generado en memoria: {len(pdf_bytes)} bytes")
-        return pdf_bytes
-        
-    except Exception as e:
-        print(f"[ERROR] Error generando PDF con firma: {e}")
-        import traceback
-        traceback.print_exc()
-        return None
+    """Retired: use the Clínica Parque report reader."""
+    from apps.services.report_pdf_service import ReportPdfNotAvailable
+    raise ReportPdfNotAvailable('PDF_GENERATION_RETIRED')
 
 @report_bp.route('/plantilla/<guid>', methods=['GET'])
 def api_plantilla(guid):
@@ -849,6 +467,7 @@ def get_inf_predef():
 
 
 @report_bp.route('/verpdf/<report_id>', methods=['GET'])
+@jwt_required()
 def verpdf(report_id):
     """Endpoint para ver/descargar el PDF de un reporte"""
     try:
@@ -1005,6 +624,7 @@ def firmar_reporte():
                 legacy_impressions=existing[5], legacy_conclusion=existing[6],
                 reason_fallback=existing[7] or existing[8],
             )
+            fields = remove_indicative_brackets(fields)
             if not fields_are_complete(fields):
                 cursor.close(); connection.close()
                 return jsonify({'error': 'Razón del estudio, Contenido y Conclusión son requeridos', 'code': 'REPORT_FIELDS_REQUIRED'}), 400
@@ -1014,10 +634,11 @@ def firmar_reporte():
         cursor.execute(
             """
             UPDATE nextris.tbreport
-            SET iduser = %s, wassaved = TRUE, date = NOW()
+            SET iduser = %s, wassaved = TRUE, date = NOW(),
+                study_reason = %s, content = %s, conclusion = %s
             WHERE idexamination = %s
             """,
-            (reporter_physician_id, exam_id),
+            (reporter_physician_id, fields['study_reason'], fields['content'], fields['conclusion'], exam_id),
         )
         cursor.execute(
             """
@@ -1125,14 +746,12 @@ def send_mail(report_id):
         
         print(f"[DEBUG] GUID examination: {guid_examination}")
 
-        from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
+        from apps.services.report_view_service import ReportViewUnavailable, resolve_report_view, report_view_text
         try:
-            rendered = render_report_pdf(report_id)
-        except ReportPdfNotAvailable:
-            return jsonify({"error": "Informe PDF no disponible"}), 404
-            
-        print("[DEBUG] PDF encontrado, preparando email...")
-        
+            external_text = report_view_text(resolve_report_view(report_id)['report'])
+        except ReportViewUnavailable as error:
+            return jsonify({'error': str(error), 'code': error.code}), error.status
+
         # Crear el mensaje de email
         msg = MIMEMultipart()
         msg['From'] = FROM_EMAIL
@@ -1140,14 +759,9 @@ def send_mail(report_id):
         msg['Subject'] = 'Centro Médico - Informe de estudio e Imágenes'
         
         # Cuerpo del mensaje
-        body_text = f'Adjunto encontrarás el reporte en PDF.\nLink de las imágenes: http://192.168.1.44/viewer.html?studyUID={study_instance_uid}'
+        body_text = f'{external_text}\n\nLink de las imágenes: http://192.168.1.44/viewer.html?studyUID={study_instance_uid}'
         body = MIMEText(body_text)
         msg.attach(body)
-        
-        # Adjuntar el archivo PDF
-        pdf_attachment = MIMEApplication(rendered.content, _subtype='pdf')
-        pdf_attachment.add_header('Content-Disposition', 'attachment', filename=rendered.filename)
-        msg.attach(pdf_attachment)
         
         # Enviar el email
         with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:

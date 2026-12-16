@@ -14,18 +14,17 @@ Autenticación: Bearer Token estático en header Authorization
 import uuid
 import os
 import json
-import requests
 from datetime import datetime
 from functools import wraps
-from flask import jsonify, request
-from flask_jwt_extended import jwt_required
+from flask import jsonify, request, has_request_context
+from flask_jwt_extended import jwt_required, get_jwt, get_jwt_identity
 import psycopg2
 from psycopg2 import OperationalError
 from apps.api import api_blueprint
 from apps.api.permissions import require_permission
 from apps.authentication.util import hash_pass
 from apps.home.services.hl7_service import HL7Service
-from apps.api.viewer_share_service import create_for_exam
+from apps.services.infoparque import InfoParqueClient, build_report_payload
 from apps.services.report_fields import canonical_fields_from_row, normalize_report_payload
 from apps.services.clinicaparque_workflow import (
     WORKFLOW_ALREADY_READ,
@@ -441,35 +440,64 @@ def _resolve_external_laterality(cursor, value):
 
 
 def _resolve_external_physician(cursor, value):
-    """Resolve an external username/national number, never a GUID input."""
+    """Prefer the Clínica Parque ID; retain legacy username/national number lookup."""
     if value is None or str(value).strip() == '':
         return None
     value = str(value).strip()
     cursor.execute(
         """
-        SELECT guid
-        FROM nextris.tbuser
-        WHERE username = %s OR nationalnumber = %s
+        SELECT u.guid
+        FROM nextris.tbuser u
+        LEFT JOIN nextris.tbuser_medical_data md ON md.user_id = u.guid
+        WHERE md.integration_id_1 = %s OR u.username = %s OR u.nationalnumber = %s
+        ORDER BY (md.integration_id_1 = %s) DESC NULLS LAST
         LIMIT 1
         """,
-        (value, value),
+        (value, value, value, value),
     )
     row = cursor.fetchone()
     return row[0] if row else None
+
+
+def _resolve_communication_executor(cursor, execution_source=None):
+    """Use verified session claims; background jobs never inherit a signer."""
+    if execution_source in ('timer', 'system'):
+        return None, None, None, execution_source
+    if has_request_context():
+        try:
+            claims = get_jwt()
+            user_id = claims.get('impersonator_id') or get_jwt_identity()
+        except RuntimeError:
+            user_id = None
+        if user_id:
+            user_id = str(user_id)
+            cursor.execute("""
+                SELECT username,
+                       NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(name), ''), NULLIF(TRIM(surname), ''))), '')
+                FROM nextris.tbuser WHERE guid = %s
+            """, (user_id,))
+            user = cursor.fetchone()
+            username = user[0] if user else claims.get('impersonator_username') or claims.get('username')
+            return user_id, user[1] if user else None, username, 'user'
+        return None, None, None, 'external_api'
+    return None, None, None, 'system'
 
 
 def _log_communication(endpoint, patient_id=None, patient_name=None,
                        accession_number=None, order_id=None,
                        request_body=None, response_status=200,
                        response_body=None, success=True, error_message=None,
-                       start_time=None):
+                       start_time=None, http_method='POST', execution_source=None):
     """Registra un log de comunicación en la tabla communication_logs."""
+    connection = None
+    cursor = None
     try:
         db_config = get_db_config()
         if not db_config:
             return
         connection = psycopg2.connect(**db_config)
         cursor = connection.cursor()
+        executor = _resolve_communication_executor(cursor, execution_source)
 
         duration_ms = None
         if start_time:
@@ -481,31 +509,39 @@ def _log_communication(endpoint, patient_id=None, patient_name=None,
                 guid, received_at, api_endpoint, http_method,
                 patient_id, patient_name, accession_number, order_id,
                 request_body, response_status, response_body,
-                success, error_message, source_ip, duration_ms
+                success, error_message, source_ip, duration_ms,
+                executed_by_user_id, executed_by_name, executed_by_username, execution_source
             ) VALUES (
                 %s, NOW(), %s, %s,
                 %s, %s, %s, %s,
                 %s, %s, %s,
+                %s, %s, %s, %s,
                 %s, %s, %s, %s
             )
             """,
             (
-                str(uuid.uuid4()), endpoint, 'POST',
+                str(uuid.uuid4()), endpoint, http_method,
                 patient_id, patient_name, accession_number, order_id,
                 request_body, response_status, response_body,
-                success, error_message, request.remote_addr, duration_ms,
+                success, error_message, request.remote_addr if has_request_context() else None, duration_ms,
+                *executor,
             ),
         )
         connection.commit()
-        cursor.close()
-        connection.close()
     except Exception as e:
+        if connection is not None:
+            connection.rollback()
         print(f"[LOG] Error logging communication: {str(e)}")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if connection is not None:
+            connection.close()
 
 
 def _communication_direction(endpoint):
     """Clasifica el sentido del mensaje para la vista de monitoreo."""
-    return 'Enviado' if endpoint in (
+    return 'Enviado' if endpoint.startswith('/api/pacsv1/') or endpoint in (
         '/clinicaparque/reports/send',
         '/clinicaparque/reports/send-test',
     ) else 'Recibido'
@@ -530,11 +566,58 @@ def _serialize_communication_log(row, include_body=False):
         'source_ip': row[11],
         'duration_ms': row[12],
         'direction': _communication_direction(row[2]),
+        'executed_by_user_id': row[20] if len(row) >= 24 else None,
+        'executed_by_name': row[21] if len(row) >= 24 else None,
+        'executed_by_username': row[22] if len(row) >= 24 else None,
+        'execution_source': row[23] if len(row) >= 24 else None,
+        'can_retry_same': bool(row[24]) if len(row) > 24 else False,
     }
     if include_body:
         data['request_body'] = row[13]
         data['response_body'] = row[14]
+    elif len(row) > 15 and row[15]:
+        data['report_queue'] = {
+            'id': str(row[15]),
+            'status': row[16],
+            'scheduled_at': f'{row[17].isoformat()}Z' if row[17] else None,
+            'attempts': row[18],
+            'remaining_seconds': max(0, int(row[19] or 0)),
+        }
     return data
+
+
+def _communication_entries_sql():
+    """Combine HTTP history and queued/cancelled deliveries before filtering/paging."""
+    return """
+        WITH entries AS (
+            SELECT guid::text, received_at, api_endpoint, http_method,
+                   patient_id, patient_name, accession_number, order_id,
+                   response_status, success, error_message, source_ip,
+                   duration_ms, NULL::text AS request_body, NULL::text AS response_body,
+                   NULL::text AS queue_id, NULL::text AS queue_status,
+                   NULL::timestamp AS scheduled_at, NULL::integer AS attempts,
+                   NULL::numeric AS remaining_seconds,
+                   executed_by_user_id, executed_by_name, executed_by_username, execution_source,
+                   (request_body IS NOT NULL AND POSITION('"report"' IN request_body) > 0) AS can_retry_same
+            FROM nextris.communication_logs
+            UNION ALL
+            SELECT 'queue:' || q.id::text, q.created_at,
+                   '/clinicaparque/reports/send', 'POST', dp.patientid,
+                   CONCAT_WS(', ', NULLIF(TRIM(dp.surname), ''), NULLIF(TRIM(dp.name), '')),
+                   e.localacc, link.external_order_id,
+                   NULL, CASE WHEN q.status = 'failed' THEN FALSE ELSE NULL END,
+                   q.last_error, NULL, NULL, NULL, NULL,
+                   q.id::text, q.status, q.scheduled_at, q.attempts,
+                   EXTRACT(EPOCH FROM (q.scheduled_at - (CASE WHEN q.status = 'paused' THEN q.paused_at ELSE CURRENT_TIMESTAMP AT TIME ZONE 'UTC' END))),
+                   NULL, NULL, NULL, 'scheduled', q.report_payload IS NOT NULL
+            FROM nextris.clinicaparque_report_queue q
+            LEFT JOIN nextris.tbexamination e ON e.guid::text = q.exam_id
+            LEFT JOIN nextris.datapatient dp ON dp.guid = e.idpatient
+            LEFT JOIN nextris.clinicaparque_order_links link
+                ON link.examination_guid = e.guid AND link.source = 'clinicaparque'
+            WHERE q.status IN ('pending', 'processing', 'failed', 'cancelled', 'paused')
+        )
+    """
 
 
 @api_blueprint.route('/clinicaparque/logs', methods=['GET'])
@@ -551,8 +634,8 @@ def clinicaparque_communication_logs():
     date_from = request.args.get('date_from', '').strip()
     date_to = request.args.get('date_to', '').strip()
 
-    if success_filter not in ('', 'true', 'false'):
-        return jsonify({'success': False, 'message': 'El filtro success debe ser true o false'}), 400
+    if success_filter not in ('', 'true', 'false', 'waiting', 'cancelled', 'paused'):
+        return jsonify({'success': False, 'message': 'El filtro success debe ser true, false, waiting, cancelled o paused'}), 400
 
     conditions = []
     params = []
@@ -566,7 +649,13 @@ def clinicaparque_communication_logs():
     if endpoint_filter:
         conditions.append('api_endpoint = %s')
         params.append(endpoint_filter)
-    if success_filter:
+    if success_filter == 'waiting':
+        conditions.append("queue_status = 'pending'")
+    elif success_filter == 'paused':
+        conditions.append("queue_status = 'paused'")
+    elif success_filter == 'cancelled':
+        conditions.append("queue_status = 'cancelled'")
+    elif success_filter:
         conditions.append('success = %s')
         params.append(success_filter == 'true')
     if date_from:
@@ -600,28 +689,48 @@ def clinicaparque_communication_logs():
             *(row[0] for row in cursor.fetchall()),
             '/clinicaparque/cancel-study',
             '/clinicaparque/already-read',
+            '/clinicaparque/reports/send',
         })
-        cursor.execute(f"SELECT COUNT(*) FROM nextris.communication_logs {where_clause}", params)
+        entries_sql = _communication_entries_sql()
+        cursor.execute(f"{entries_sql} SELECT COUNT(*) FROM entries {where_clause}", params)
         total = cursor.fetchone()[0]
 
         cursor.execute(
             f"""
+            {entries_sql}
             SELECT guid, received_at, api_endpoint, http_method,
                    patient_id, patient_name, accession_number, order_id,
                    response_status, success, error_message, source_ip,
-                   duration_ms, NULL, NULL
-            FROM nextris.communication_logs
+                   duration_ms, request_body, response_body,
+                   queue_id, queue_status, scheduled_at, attempts, remaining_seconds,
+                   executed_by_user_id, executed_by_name, executed_by_username, execution_source, can_retry_same
+            FROM entries
             {where_clause}
-            ORDER BY received_at DESC
+            ORDER BY received_at DESC, guid DESC
             LIMIT %s OFFSET %s
             """,
             params + [per_page, offset],
         )
         logs = [_serialize_communication_log(row) for row in cursor.fetchall()]
+        # Queue state is separate from HTTP history: signing is not delivery.
+        cursor.execute("""
+            SELECT q.id, e.localacc, q.status, q.scheduled_at,
+                   q.attempts, q.last_error
+            FROM nextris.clinicaparque_report_queue q
+            LEFT JOIN nextris.tbexamination e ON e.guid::text = q.exam_id
+            WHERE q.status IN ('pending', 'processing', 'failed', 'paused')
+            ORDER BY q.created_at DESC
+        """)
+        report_queue = [{
+            'id': str(row[0]), 'accession_number': row[1], 'status': row[2],
+            'scheduled_at': f'{row[3].isoformat()}Z' if row[3] else None,
+            'attempts': row[4], 'last_error': row[5],
+        } for row in cursor.fetchall()]
         return jsonify({
             'success': True,
             'data': {
                 'items': logs,
+                'report_queue': report_queue,
                 'page': page,
                 'per_page': per_page,
                 'total': total,
@@ -658,7 +767,10 @@ def clinicaparque_communication_log_detail(log_guid):
             SELECT guid, received_at, api_endpoint, http_method,
                    patient_id, patient_name, accession_number, order_id,
                    response_status, success, error_message, source_ip,
-                   duration_ms, request_body, response_body
+                   duration_ms, request_body, response_body,
+                   NULL, NULL, NULL, NULL, NULL,
+                   executed_by_user_id, executed_by_name, executed_by_username, execution_source,
+                   (request_body IS NOT NULL AND POSITION('"report"' IN request_body) > 0) AS can_retry_same
             FROM nextris.communication_logs
             WHERE guid = %s
             LIMIT 1
@@ -3535,181 +3647,270 @@ def clinicaparque_reset_password():
 # =============================================================================
 # ENDPOINT: Envío de Reportes a Sistema Externo
 # =============================================================================
-CLINICAPARQUE_REPORTS_URL = os.environ.get(
-    'CLINICAPARQUE_REPORTS_URL',
-    'http://192.168.0.76:9292/receive/'
-)
+def _send_report_to_external(exam_id, connection=None, created_by='system', preview_only=False, execution_source=None, payload_override=None, queue_id=None):
+    """Single delivery path for manual sends and the existing signature queue.
 
-
-def _send_report_to_external(exam_id, connection=None, created_by='system'):
+    Does not create viewer links or commit a caller-owned transaction.
+    preview_only returns the prepared payload without transport or delivery logs.
     """
-    Función helper para enviar un reporte al sistema externo.
-    Puede usarse tanto desde el endpoint manual como desde hooks automáticos (sign).
-
-    Returns:
-        dict con claves: success (bool), external_status (int), viewer_link (str), error (str)
-    """
-    db_config = get_db_config()
-    if not db_config:
-        return {'success': False, 'external_status': 0, 'viewer_link': '', 'error': 'Error de configuración de base de datos'}
-
     owns_connection = connection is None
-    if owns_connection:
-        connection = psycopg2.connect(**db_config)
-    cursor = connection.cursor()
-    _ensure_clinicaparque_order_links(cursor)
-
+    cursor = None
+    patient_id = patient_name = accession = order_id = None
+    external_payload = None
+    start_time = datetime.now()
+    result = {'success': False, 'external_status': 0, 'error': 'No se pudo preparar el informe',
+              'error_code': 'REPORT_PREPARATION_ERROR', 'response_body': None}
     try:
+        if connection is None:
+            connection = psycopg2.connect(**get_db_config())
+        cursor = connection.cursor()
         cursor.execute("""
-            SELECT
-                ex.guid,
-                ex.localacc,
-                ex.studyinstanceuid,
-                dp.patientid,
-                dp.nationalcode,
-                CONCAT(dp.name, ' ', dp.surname) as patient_name,
-                dp.birthdate,
-                dp.sexcode,
-                st.description as study_description,
-                l.external_order_id,
-                ex.clinicalquestion,
-                ex.history
+            SELECT ex.localacc, dp.patientid,
+                   CONCAT(dp.name, ' ', dp.surname), l.external_order_id,
+                   st.code, lat.description, md.integration_id_1,
+                   r.study_reason, r.content, r.conclusion,
+                   r.findings, r.techniques, r.impressions, r.conclusions,
+                   ex.clinicalquestion, ex.history,
+                   COALESCE(ex.isreported, 0),
+                   COALESCE(ex.clinicaparque_workflow_state, 'pending')
             FROM nextris.tbexamination ex
             LEFT JOIN nextris.datapatient dp ON ex.idpatient = dp.guid
             LEFT JOIN nextris.isstudytype st ON ex.studytype_id = st.guid
+            LEFT JOIN nextris.islaterality lat ON ex.laterality_id = lat.guid
             LEFT JOIN nextris.clinicaparque_order_links l
                 ON l.examination_guid = ex.guid AND l.source = 'clinicaparque'
+            LEFT JOIN nextris.tbreport r ON r.idexamination = ex.guid
+            LEFT JOIN nextris.tbuser u ON u.guid = r.iduser
+            LEFT JOIN nextris.tbuser_medical_data md ON md.user_id = u.guid
             WHERE ex.guid = %s
             LIMIT 1
         """, (exam_id,))
-        exam_row = cursor.fetchone()
-
-        if not exam_row:
-            return {'success': False, 'external_status': 404, 'viewer_link': '', 'error': 'Examen no encontrado'}
-
-        exam_guid, accession_number, study_uid, patient_id, patient_dni, patient_name, birthdate, sexcode, study_description, external_order_id, clinical_question, history = exam_row
-
-        cursor.execute("""
-            SELECT
-                r.study_reason,
-                r.content,
-                r.conclusion,
-                r.findings,
-                r.techniques,
-                r.impressions,
-                r.conclusions,
-                r.date,
-                r.createdon,
-                r.iduser
-            FROM nextris.tbreport r
-            WHERE r.idexamination = %s
-            LIMIT 1
-        """, (exam_id,))
-        report_row = cursor.fetchone()
-
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError('Examen no encontrado')
+        accession, patient_id, patient_name, order_id = row[:4]
+        if row[16] != 1:
+            raise ValueError('El informe debe estar firmado antes de enviarse')
+        if row[17] in ('cancelled', 'already_read'):
+            raise ValueError('El estado del estudio no permite enviar el informe a InfoParque')
         fields = canonical_fields_from_row(
-            report_row[0] if report_row else None,
-            report_row[1] if report_row else None,
-            report_row[2] if report_row else None,
-            legacy_findings=report_row[3] if report_row else None,
-            legacy_technique=report_row[4] if report_row else None,
-            legacy_impressions=report_row[5] if report_row else None,
-            legacy_conclusion=report_row[6] if report_row else None,
-            reason_fallback=clinical_question or history or study_description,
+            row[7], row[8], row[9], legacy_findings=row[10],
+            legacy_technique=row[11], legacy_impressions=row[12], legacy_conclusion=row[13],
+            reason_fallback=row[14] or row[15],
         )
-        report_date = report_row[7].isoformat() if report_row and report_row[7] else None
-        report_created = report_row[8].isoformat() if report_row and report_row[8] else None
-        rad_guid = report_row[9] if report_row else None
-
-        rad_id = ''
-        if rad_guid:
-            cursor.execute("""
-                SELECT username FROM nextris.tbuser WHERE guid = %s LIMIT 1
-            """, (rad_guid,))
-            rad_row = cursor.fetchone()
-            rad_id = rad_row[0] if rad_row else str(rad_guid)
-
-        try:
-            share_data = create_for_exam(exam_id, created_by=created_by, connection=connection)
-            viewer_link = share_data.get('share_url', '')
-        except Exception as share_err:
-            print(f"[SEND REPORT] Error generando share link: {share_err}")
-            viewer_link = ''
-
-        if owns_connection:
-            connection.commit()
+        if payload_override is not None:
+            if not isinstance(payload_override, dict) or not isinstance(payload_override.get('report'), dict):
+                raise ValueError('No hay una copia válida del reporte original')
+            if str(payload_override.get('accession_number')) != str(accession) or str(payload_override.get('orderId')) != str(order_id):
+                raise ValueError('El reporte original no corresponde a la orden actual')
+            external_payload = payload_override
+        else:
+            external_payload = build_report_payload(order_id, accession, row[6], row[4], fields, row[5])
+        if preview_only:
+            return {'success': True, 'payload': external_payload, 'error': None}
+        if queue_id is not None:
+            cursor.execute("UPDATE nextris.clinicaparque_report_queue SET report_payload = %s::jsonb WHERE id = %s AND status = 'processing'", (json.dumps(external_payload, ensure_ascii=False), str(queue_id)))
+            if owns_connection:
+                connection.commit()
+        # Release DB resources before the network request, including in workers.
         cursor.close()
+        cursor = None
         if owns_connection:
             connection.close()
-
-        external_payload = {
-            'patient': {
-                'id': patient_id or '',
-                'dni': patient_dni or '',
-                'name': patient_name or '',
-                'accession_number': accession_number or ''
-            },
-            'report': {
-                'study_reason': fields['study_reason'] or '',
-                'technique': '',
-                'findings': fields['content'] or '',
-                'impressions': '',
-                'conclusions': fields['conclusion'] or '',
-                'report_date': report_date or report_created or '',
-                'study_uid': study_uid or ''
-            },
-            'order': {
-                'orderId': external_order_id or '',
-                'accessionNumber': accession_number or '',
-            },
-            'rad_id': rad_id,
-            'viewer_link': viewer_link
-        }
-
-        external_url = CLINICAPARQUE_REPORTS_URL
-        try:
-            external_response = requests.post(
-                external_url,
-                json=external_payload,
-                headers={'Content-Type': 'application/json'},
-                timeout=30
-            )
-            ext_status = external_response.status_code
-            ext_body = external_response.text[:500] if external_response.text else ''
-            ext_success = ext_status >= 200 and ext_status < 300
-        except requests.exceptions.RequestException as req_err:
-            ext_status = 0
-            ext_body = str(req_err)
-            ext_success = False
-            print(f"[SEND REPORT] Error conectando con sistema externo: {req_err}")
-
-        start_time = datetime.now()
-        _log_communication('/clinicaparque/reports/send',
-                          patient_id=patient_id,
-                          patient_name=patient_name,
-                          accession_number=accession_number,
-                          request_body=str({
-                              'orderId': external_order_id,
-                              'accessionNumber': accession_number,
-                          }),
-                          response_status=ext_status,
-                          response_body=ext_body,
-                          success=ext_success,
-                          error_message=None if ext_success else 'Error en comunicación externa',
-                          start_time=start_time)
-
-        if not ext_success:
-            return {'success': False, 'external_status': ext_status, 'viewer_link': viewer_link, 'error': f'Error externo: {ext_status}'}
-
-        return {'success': True, 'external_status': ext_status, 'viewer_link': viewer_link, 'error': None}
-
-    except Exception as e:
-        if owns_connection and connection:
-            connection.rollback()
-            if cursor:
-                cursor.close()
+            connection = None
+        result = InfoParqueClient().send_report(external_payload)
+    except ValueError as error:
+        result.update(external_status=422, error=str(error), error_code='REPORT_VALIDATION_ERROR')
+    except Exception:
+        result.update(external_status=500, error='No se pudo preparar el informe para InfoParque')
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if owns_connection and connection is not None:
             connection.close()
-        return {'success': False, 'external_status': 500, 'viewer_link': '', 'error': str(e)}
+
+    if preview_only:
+        return {'success': False, 'payload': None, 'error': result['error']}
+
+    _log_communication('/clinicaparque/reports/send',
+                       patient_id=patient_id, patient_name=patient_name,
+                       accession_number=accession, order_id=order_id,
+                       request_body=json.dumps(external_payload or {'exam_id': str(exam_id)}, ensure_ascii=False),
+                       response_status=result['external_status'],
+                       response_body=json.dumps(result.get('response_body'), ensure_ascii=False),
+                       success=result['success'], error_message=result.get('error'), start_time=start_time,
+                       execution_source=execution_source)
+    return dict(result, viewer_link='')
+
+
+def _report_send_response(result):
+    if not result['success']:
+        external_status = result['external_status']
+        status = external_status if external_status in (400, 404, 409, 422) else 502
+        return jsonify({'success': False, 'message': 'No se pudo enviar el informe a InfoParque',
+                        'error': result['error'], 'code': result.get('error_code'),
+                        'external_status': external_status}), status
+    return jsonify({'success': True, 'message': 'Reporte enviado exitosamente',
+                    'external_status': result['external_status'], 'viewer_link': ''}), 200
+
+
+@api_blueprint.route('/examinations/<exam_id>/send-infoparque', methods=['POST'])
+@jwt_required()
+@require_permission('distribution.perform', include_role_permissions=True)
+def send_report_to_infoparque(exam_id):
+    return _report_send_response(_send_report_to_external(exam_id))
+
+
+@api_blueprint.route('/clinicaparque/report-queue/<uuid:queue_id>/preview', methods=['GET'])
+@jwt_required()
+@require_permission('tabs.gestion.view', include_role_permissions=True)
+def clinicaparque_queued_report_preview(queue_id):
+    """Read the current outgoing payload without sending or logging a delivery."""
+    connection = None
+    cursor = None
+    try:
+        connection = psycopg2.connect(**get_db_config())
+        cursor = connection.cursor()
+        cursor.execute('SELECT exam_id, status FROM nextris.clinicaparque_report_queue WHERE id = %s', (str(queue_id),))
+        row = cursor.fetchone()
+        cursor.close()
+        cursor = None
+        connection.close()
+        connection = None
+        if not row:
+            return jsonify({'success': False, 'message': 'Reporte programado no encontrado'}), 404
+        if row[1] == 'sent':
+            return jsonify({'success': False, 'message': 'El reporte ya fue enviado. Consulte el mensaje enviado en la tabla.'}), 409
+        preview = _send_report_to_external(str(row[0]), preview_only=True)
+        return jsonify({'success': True, 'data': {
+            'payload': preview['payload'], 'validation_error': preview.get('error'), 'status': row[1],
+        }}), 200
+    except Exception as error:
+        print(f"[CLINICAPARQUE QUEUE] Error consultando vista previa: {error}")
+        return jsonify({'success': False, 'message': 'No se pudo cargar el contenido del reporte'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@api_blueprint.route('/clinicaparque/report-queue/<uuid:queue_id>/send-now', methods=['POST'])
+@jwt_required()
+@require_permission('distribution.perform', include_role_permissions=True)
+def clinicaparque_send_queued_report_now(queue_id):
+    from apps.services.clinicaparque_report_queue import send_queued_report_now
+
+    try:
+        payload = request.get_json(silent=True) or {}
+        version = payload.get('version', 'latest') if isinstance(payload, dict) else None
+        if version not in ('same', 'latest'):
+            return jsonify({'success': False, 'message': 'version debe ser same o latest'}), 400
+        result = send_queued_report_now(queue_id, version=version)
+        if result is None:
+            return jsonify({'success': False, 'message': 'El envío cambió de estado o no conserva una copia del reporte original. Actualice la tabla.'}), 409
+        return _report_send_response(result)
+    except Exception as error:
+        print(f"[CLINICAPARQUE QUEUE] Error en envío inmediato: {error}")
+        return jsonify({'success': False, 'message': 'No se pudo enviar el reporte. Actualice la tabla para consultar su estado.'}), 500
+
+
+@api_blueprint.route('/clinicaparque/logs/<uuid:log_id>/resend', methods=['POST'])
+@jwt_required()
+@require_permission('distribution.perform', include_role_permissions=True)
+def clinicaparque_resend_logged_report(log_id):
+    from apps.services.clinicaparque_report_queue import _finish
+
+    body = request.get_json(silent=True) or {}
+    version = body.get('version') if isinstance(body, dict) else None
+    if version not in ('same', 'latest'):
+        return jsonify({'success': False, 'message': 'version debe ser same o latest'}), 400
+    connection = psycopg2.connect(**get_db_config())
+    queue_id = None
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT accession_number, order_id, request_body FROM nextris.communication_logs WHERE guid = %s AND api_endpoint = '/clinicaparque/reports/send' AND http_method = 'POST'", (str(log_id),))
+            source = cursor.fetchone()
+            if not source:
+                return jsonify({'success': False, 'message': 'Envío de reporte no encontrado'}), 404
+            cursor.execute("""
+                SELECT e.guid FROM nextris.tbexamination e
+                JOIN nextris.clinicaparque_order_links l ON l.examination_guid = e.guid AND l.source = 'clinicaparque'
+                WHERE e.localacc = %s AND l.external_order_id = %s
+                FOR UPDATE OF e
+            """, source[:2])
+            exams = cursor.fetchall()
+            if len(exams) != 1:
+                return jsonify({'success': False, 'message': 'No se pudo identificar una única orden para este envío'}), 409
+            exam_id = str(exams[0][0])
+            original = None
+            if version == 'same':
+                try:
+                    original = json.loads(source[2] or '{}')
+                except (ValueError, TypeError):
+                    original = None
+                if not isinstance(original, dict) or not isinstance(original.get('report'), dict):
+                    return jsonify({'success': False, 'message': 'Este intento no conserva una copia del reporte. Seleccione última versión.'}), 409
+            cursor.execute("""
+                SELECT id, status FROM nextris.clinicaparque_report_queue
+                WHERE exam_id = %s AND status IN ('pending', 'paused', 'processing')
+                ORDER BY created_at DESC FOR UPDATE
+            """, (exam_id,))
+            active = cursor.fetchall()
+            if any(row[1] == 'processing' for row in active):
+                return jsonify({'success': False, 'message': 'El reporte ya se está enviando'}), 409
+            # Consume pending timers in the same transaction as the manual claim.
+            cursor.execute("UPDATE nextris.clinicaparque_report_queue SET status = 'cancelled', paused_at = NULL WHERE exam_id = %s AND status IN ('pending', 'paused')", (exam_id,))
+            queue_id = str(uuid.uuid4())
+            cursor.execute("""
+                INSERT INTO nextris.clinicaparque_report_queue (id, exam_id, scheduled_at, status, attempts, locked_at, report_payload)
+                VALUES (%s, %s, NOW(), 'processing', 1, NOW(), %s::jsonb)
+            """, (queue_id, exam_id, json.dumps(original) if original else None))
+        connection.commit()
+        result = _send_report_to_external(exam_id, payload_override=original, queue_id=queue_id)
+        _finish(connection, queue_id, bool(result.get('success')), result.get('error'))
+        return _report_send_response(result)
+    except Exception as error:
+        connection.rollback()
+        if queue_id:
+            _finish(connection, queue_id, False, 'Error al reenviar el reporte')
+        print(f"[CLINICAPARQUE QUEUE] Error reenviando reporte: {error}")
+        return jsonify({'success': False, 'message': 'No se pudo reenviar el reporte'}), 500
+    finally:
+        connection.rollback()
+        connection.close()
+
+
+@api_blueprint.route('/clinicaparque/report-queue/<uuid:queue_id>/pause', methods=['POST'])
+@api_blueprint.route('/clinicaparque/report-queue/<uuid:queue_id>/resume', methods=['POST'])
+@jwt_required()
+@require_permission('distribution.perform', include_role_permissions=True)
+def clinicaparque_pause_resume_queued_report(queue_id):
+    from apps.services.clinicaparque_report_queue import set_queued_report_paused
+
+    paused = request.path.endswith('/pause')
+    try:
+        if not set_queued_report_paused(queue_id, paused):
+            return jsonify({'success': False, 'message': 'El estado del envío cambió. Actualice la tabla.'}), 409
+        return jsonify({'success': True, 'message': 'Envío pausado' if paused else 'Temporizador reanudado'}), 200
+    except Exception as error:
+        print(f"[CLINICAPARQUE QUEUE] Error pausando/reanudando envío: {error}")
+        return jsonify({'success': False, 'message': 'No se pudo actualizar el temporizador de envío.'}), 500
+
+
+@api_blueprint.route('/clinicaparque/report-queue/<uuid:queue_id>/cancel', methods=['POST'])
+@jwt_required()
+@require_permission('distribution.perform', include_role_permissions=True)
+def clinicaparque_cancel_queued_report(queue_id):
+    from apps.services.clinicaparque_report_queue import cancel_queued_report
+
+    try:
+        if not cancel_queued_report(queue_id):
+            return jsonify({'success': False, 'message': 'El reporte ya se está enviando o dejó de estar pendiente. No se puede cancelar el envío.'}), 409
+        return jsonify({'success': True, 'message': 'Envío cancelado'}), 200
+    except Exception as error:
+        print(f"[CLINICAPARQUE QUEUE] Error cancelando envío: {error}")
+        return jsonify({'success': False, 'message': 'No se pudo cancelar el envío. Actualice la tabla para consultar su estado.'}), 500
 
 
 @api_blueprint.route('/clinicaparque/reports/send', methods=['POST'])
@@ -3717,7 +3918,7 @@ def _send_report_to_external(exam_id, connection=None, created_by='system'):
 def clinicaparque_send_report():
     """
     Envía datos del reporte a sistema externo (Clínica Parque).
-    Incluye datos del paciente, examen, reporte y link corto del visor.
+    Usa el contrato InfoParque PACS; el JSON saliente no incluye datos de paciente ni visor.
 
     POST /api/clinicaparque/reports/send
     Authorization: Bearer <token>
@@ -3754,22 +3955,7 @@ def clinicaparque_send_report():
             return jsonify({'success': False, 'message': 'No se encontró la orden'}), 404
         exam_id = order_row[0]
 
-        result = _send_report_to_external(exam_id)
-
-        if not result['success']:
-            return jsonify({
-                'success': False,
-                'message': 'Error al enviar reporte al sistema externo',
-                'error': result['error'],
-                'external_status': result['external_status']
-            }), 502
-
-        return jsonify({
-            'success': True,
-            'message': 'Reporte enviado exitosamente',
-            'external_status': result['external_status'],
-            'viewer_link': result['viewer_link']
-        }), 200
+        return _report_send_response(_send_report_to_external(exam_id))
 
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -3777,76 +3963,6 @@ def clinicaparque_send_report():
 
 @api_blueprint.route('/clinicaparque/reports/send-test', methods=['POST'])
 def clinicaparque_send_report_test():
-    """
-    Endpoint de testing sin autenticación para probar envío a sistema externo.
-    Envía un reporte mock al destino configurado en CLINICAPARQUE_REPORTS_URL.
-    """
-    try:
-        start_time = datetime.now()
-
-        external_payload = {
-            'patient': {
-                'id': 'NR-TEST-001',
-                'dni': '12345678',
-                'name': 'Juan Pérez TEST',
-                'accession_number': 'ACC-TEST-001'
-            },
-            'report': {
-                'study_reason': 'Dolor torácico',
-                'technique': 'Radiografía de tórax frontal y lateral',
-                'findings': 'Campos pulmonares simétricos, sin hallazgos agudos.',
-                'impressions': 'Estudio dentro de parámetros normales.',
-                'conclusions': 'No se observan anormalidades.',
-                'report_date': datetime.now().strftime('%Y-%m-%d'),
-                'study_uid': '1.2.840.113619.2.55.3.123456'
-            },
-            'viewer_link': 'https://clinicacp.ddns.net/api/s/test123'
-        }
-
-        external_url = CLINICAPARQUE_REPORTS_URL
-        try:
-            external_response = requests.post(
-                external_url,
-                json=external_payload,
-                headers={'Content-Type': 'application/json'},
-                timeout=30
-            )
-            ext_status = external_response.status_code
-            ext_body = external_response.text[:500] if external_response.text else ''
-            ext_success = ext_status >= 200 and ext_status < 300
-            print(f"[SEND TEST] Response status: {ext_status}, body: {ext_body[:200]}")
-        except requests.exceptions.RequestException as req_err:
-            ext_status = 0
-            ext_body = str(req_err)
-            ext_success = False
-            print(f"[SEND TEST] Error conectando: {req_err}")
-
-        _log_communication('/clinicaparque/reports/send-test',
-                          patient_id='NR-TEST-001',
-                          patient_name='Juan Pérez TEST',
-                          accession_number='ACC-TEST-001',
-                          request_body=str(external_payload),
-                          response_status=ext_status,
-                          response_body=ext_body,
-                          success=ext_success,
-                          error_message=None if ext_success else 'Error en comunicación externa',
-                          start_time=start_time)
-
-        if ext_success:
-            return jsonify({
-                'success': True,
-                'message': 'Reporte de prueba enviado exitosamente',
-                'external_status': ext_status,
-                'payload_sent': external_payload
-            }), 200
-        else:
-            return jsonify({
-                'success': False,
-                'message': 'Error al enviar reporte de prueba',
-                'external_status': ext_status,
-                'external_response': ext_body
-            }), 502
-
-    except Exception as e:
-        user_msg = _sanitize_error(e, 'SEND TEST')
-        return jsonify({'success': False, 'message': user_msg}), 500
+    """Retired: a test payload must never be delivered to the clinical receiver."""
+    return jsonify({'success': False, 'message': 'Envío de prueba retirado; validar con HTTP simulado',
+                    'code': 'TEST_DELIVERY_RETIRED'}), 410

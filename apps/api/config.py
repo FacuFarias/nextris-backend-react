@@ -9,14 +9,13 @@ from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 import psycopg2
 from apps.api import api_blueprint
 from apps.api.permissions import (
-    ensure_permissions_schema,
-    seed_permissions,
     get_permission_catalog,
     get_user_permission_codes,
     get_default_permissions_for_role,
     replace_user_permissions,
     normalize_permission_codes,
-    require_permission,
+    require_permission, require_any_permission, user_has_permission_code,
+    DISABLED_MODULES,
 )
 import uuid
 import os
@@ -25,11 +24,14 @@ import secrets
 import string
 import hashlib
 import json
+import re
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from PIL import Image
+from apps.services.medical_images import validate_medical_image
+from apps.services.cp_other_doctors import check_rad_id_available
 from apps.api.facility_plan_usage import (
     ensure_plan_management_schema,
     get_global_plan_snapshot,
@@ -236,13 +238,25 @@ def ensure_user_medical_table(connection):
             aclaracion_firma VARCHAR(255) NOT NULL,
             matricula_nacional VARCHAR(100) NOT NULL,
             firma_digital VARCHAR(500),
+            sello_digital VARCHAR(500),
             firma_habilitada BOOLEAN DEFAULT FALSE,
+            integration_id_1 VARCHAR(100),
             fecha_creacion TIMESTAMP DEFAULT NOW(),
             fecha_actualizacion TIMESTAMP DEFAULT NOW(),
             FOREIGN KEY (user_id) REFERENCES nextris.tbuser(guid) ON DELETE CASCADE
         );
         """
     )
+    if not _column_exists(connection, 'nextris', 'tbuser_medical_data', 'integration_id_1'):
+        cursor.execute(
+            "ALTER TABLE nextris.tbuser_medical_data "
+            "ADD COLUMN IF NOT EXISTS integration_id_1 VARCHAR(100)"
+        )
+    if not _column_exists(connection, 'nextris', 'tbuser_medical_data', 'sello_digital'):
+        cursor.execute(
+            "ALTER TABLE nextris.tbuser_medical_data "
+            "ADD COLUMN IF NOT EXISTS sello_digital VARCHAR(500)"
+        )
     connection.commit()
     cursor.close()
 
@@ -264,12 +278,11 @@ DEFAULT_OPTIONAL_MODULES = [
     #     'name': 'Reportes estructurados',
     #     'description': 'Parsers, mapeo de variables, conceptos y criterios, plantillas inteligentes.',
     # },
-    # nexi — deshabilitado temporalmente
-    # {
-    #     'code': 'nexi',
-    #     'name': 'Nexi',
-    #     'description': 'Asistente Nexi y sus vistas de interaccion.',
-    # },
+    {
+        'code': 'nexi',
+        'name': 'Nexi',
+        'description': 'Asistente Nexi y sus vistas de interaccion.',
+    },
     {
         'code': 'patient_portal',
         'name': 'Portal de pacientes',
@@ -465,6 +478,7 @@ Este es un mensaje automático, por favor no responder.
 
 @api_blueprint.route('/config/system', methods=['GET'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def get_system_config():
     """
     Obtiene la configuración general del sistema
@@ -496,6 +510,7 @@ def get_system_config():
 
 @api_blueprint.route('/config/system', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_system_config():
     """
     Actualiza la configuración del sistema
@@ -553,6 +568,8 @@ def workflow_config():
         }
     }
     """
+    if request.method != 'GET' and not user_has_permission_code(get_jwt_identity(), 'tabs.config.view'):
+        return jsonify(success=False, message='No tiene permiso: tabs.config.view'), 403
     try:
         config = get_db_config()
         if not config:
@@ -732,6 +749,7 @@ def get_study_types_config():
 
 @api_blueprint.route('/config/study-types', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_study_type():
     """
     Crea un nuevo tipo de estudio
@@ -824,6 +842,7 @@ def create_study_type():
 
 @api_blueprint.route('/config/study-types/<study_type_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_study_type(study_type_id):
     """
     Actualiza un tipo de estudio existente
@@ -934,6 +953,7 @@ def update_study_type(study_type_id):
 
 @api_blueprint.route('/config/study-types/<study_type_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_study_type(study_type_id):
     """
     Elimina un tipo de estudio
@@ -1073,6 +1093,7 @@ def get_modalities():
 
 @api_blueprint.route('/config/modalities', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_modality():
     """
     Crea una nueva modalidad
@@ -1150,6 +1171,7 @@ def create_modality():
 
 @api_blueprint.route('/config/modalities/<modality_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_modality(modality_id):
     """
     Actualiza una modalidad existente
@@ -1240,6 +1262,7 @@ def update_modality(modality_id):
 
 @api_blueprint.route('/config/modalities/<modality_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_modality(modality_id):
     """
     Elimina una modalidad
@@ -1332,7 +1355,7 @@ def get_body_parts():
         for row in results:
             body_parts.append({
                 'guid': row[0],
-                'description': row[1]
+                'description': row[1],
             })
         
         return jsonify({
@@ -1349,6 +1372,7 @@ def get_body_parts():
 
 @api_blueprint.route('/config/body-parts', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_body_part():
     """
     Crea una nueva parte del cuerpo
@@ -1424,6 +1448,7 @@ def create_body_part():
 
 @api_blueprint.route('/config/body-parts/<body_part_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_body_part(body_part_id):
     """
     Actualiza una parte del cuerpo existente
@@ -1501,6 +1526,7 @@ def update_body_part(body_part_id):
 
 @api_blueprint.route('/config/body-parts/<body_part_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_body_part(body_part_id):
     """
     Elimina una parte del cuerpo
@@ -1593,7 +1619,7 @@ def get_study_groups():
         for row in results:
             groups.append({
                 'guid': row[0],
-                'description': row[1]
+                'description': row[1],
             })
         
         return jsonify({
@@ -1610,6 +1636,7 @@ def get_study_groups():
 
 @api_blueprint.route('/config/study-groups', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_study_group():
     """
     Crea un nuevo grupo de estudio
@@ -1685,6 +1712,7 @@ def create_study_group():
 
 @api_blueprint.route('/config/study-groups/<study_group_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_study_group(study_group_id):
     """
     Actualiza un grupo de estudio existente
@@ -1762,6 +1790,7 @@ def update_study_group(study_group_id):
 
 @api_blueprint.route('/config/study-groups/<study_group_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_study_group(study_group_id):
     """
     Elimina un grupo de estudio
@@ -1910,6 +1939,7 @@ def get_equipment():
 
 @api_blueprint.route('/config/equipment', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_equipment():
     """
     Crea un nuevo equipo
@@ -1992,6 +2022,7 @@ def create_equipment():
 
 @api_blueprint.route('/config/equipment/<equipment_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_equipment(equipment_id):
     """
     Elimina un equipo
@@ -2152,6 +2183,7 @@ def get_locations():
 
 @api_blueprint.route('/config/locations', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_location():
     """
     Crea una nueva ubicación
@@ -2292,6 +2324,7 @@ def create_location():
 
 @api_blueprint.route('/config/locations/<location_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_location(location_id):
     """
     Actualiza una ubicación existente
@@ -2491,6 +2524,7 @@ def update_location(location_id):
 
 @api_blueprint.route('/config/locations/<location_id>/deactivate', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def deactivate_location(location_id):
     """Desactiva una ubicación sin eliminarla."""
     try:
@@ -2542,6 +2576,7 @@ def deactivate_location(location_id):
 
 @api_blueprint.route('/config/locations/<location_id>/activate', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def activate_location(location_id):
     """Activa una ubicación previamente desactivada."""
     try:
@@ -2593,6 +2628,7 @@ def activate_location(location_id):
 
 @api_blueprint.route('/config/locations/<location_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_location(location_id):
     """
     Elimina una ubicación
@@ -2714,6 +2750,7 @@ def get_equipment_schedule(equipment_id):
 
 @api_blueprint.route('/config/equipment/<equipment_id>/schedule', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_equipment_schedule(equipment_id):
     """
     Agrega un día de agenda para un equipo
@@ -2818,6 +2855,7 @@ def create_equipment_schedule(equipment_id):
 
 @api_blueprint.route('/config/equipment/<equipment_id>/schedule/<schedule_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_equipment_schedule(equipment_id, schedule_id):
     """
     Actualiza un día de agenda de un equipo
@@ -2921,6 +2959,7 @@ def update_equipment_schedule(equipment_id, schedule_id):
 
 @api_blueprint.route('/config/equipment/<equipment_id>/schedule/<schedule_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_equipment_schedule(equipment_id, schedule_id):
     """
     Elimina un día de agenda de un equipo
@@ -2980,6 +3019,7 @@ def delete_equipment_schedule(equipment_id, schedule_id):
 
 @api_blueprint.route('/config/users', methods=['GET'])
 @jwt_required()
+@require_any_permission('users.manage', 'users.permissions.manage', 'users.impersonate')
 def get_config_users():
     """
     Obtiene todos los usuarios del sistema
@@ -3111,6 +3151,8 @@ def get_config_users():
 
 @api_blueprint.route('/config/users', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
+@require_permission('users.permissions.manage')
 def create_config_user():
     """
     Crea un nuevo usuario
@@ -3213,13 +3255,10 @@ def create_config_user():
 
         result = cursor.fetchone()
 
-        # '*' representa permiso global por rol y no debe persistirse como permiso custom.
-        default_permission_codes = [
-            code for code in get_default_permissions_for_role(role_description)
-            if code and code != '*'
-        ]
-        if default_permission_codes:
-            replace_user_permissions(new_guid, default_permission_codes, connection=connection)
+        permission_codes = data.get('permission_codes', [
+            code for code in get_default_permissions_for_role(role_description) if code != '*'
+        ])
+        replace_user_permissions(new_guid, permission_codes, connection=connection)
 
         connection.commit()
 
@@ -3258,6 +3297,11 @@ def create_config_user():
             }
         }), 201
         
+    except ValueError as e:
+        if 'connection' in locals():
+            connection.rollback()
+            connection.close()
+        return jsonify(success=False, message=str(e)), 400
     except Exception as e:
         try:
             connection.rollback()
@@ -3273,6 +3317,7 @@ def create_config_user():
 
 @api_blueprint.route('/config/users/<user_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('users.manage')
 def update_config_user(user_id):
     """
     Actualiza un usuario existente
@@ -3319,6 +3364,7 @@ def update_config_user(user_id):
             FROM nextris.tbuser u
             LEFT JOIN nextris.isrole r ON r.guid = u.idrole
             WHERE u.guid = %s
+            FOR UPDATE OF u
             """,
             (user_id,)
         )
@@ -3387,7 +3433,7 @@ def update_config_user(user_id):
             updates.append("idrole = %s")
             params.append(data['role_id'])
         
-        if not updates:
+        if not updates and 'permission_codes' not in data:
             cursor.close()
             connection.close()
             return jsonify({
@@ -3395,14 +3441,24 @@ def update_config_user(user_id):
                 'message': 'No hay campos para actualizar'
             }), 400
         
-        params.append(user_id)
-        query = f"UPDATE nextris.tbuser SET {', '.join(updates)} WHERE guid = %s"
-        
-        cursor.execute(query, params)
+        if (role_changed or 'permission_codes' in data) and not user_has_permission_code(
+            get_jwt_identity(), 'users.permissions.manage'
+        ):
+            connection.rollback()
+            cursor.close()
+            connection.close()
+            return jsonify(success=False, message='No tiene permiso: users.permissions.manage'), 403
 
-        if role_changed:
-            default_permission_codes = get_default_permissions_for_role(new_role_description)
-            replace_user_permissions(user_id, default_permission_codes, connection=connection)
+        if updates:
+            params.append(user_id)
+            query = f"UPDATE nextris.tbuser SET {', '.join(updates)} WHERE guid = %s"
+            cursor.execute(query, params)
+
+        if 'permission_codes' in data or role_changed:
+            codes = data.get('permission_codes', [
+                code for code in get_default_permissions_for_role(new_role_description) if code != '*'
+            ])
+            replace_user_permissions(user_id, codes, connection=connection)
 
         connection.commit()
         
@@ -3414,7 +3470,15 @@ def update_config_user(user_id):
             'message': 'Usuario actualizado exitosamente'
         }), 200
         
+    except ValueError as e:
+        if 'connection' in locals():
+            connection.rollback()
+            connection.close()
+        return jsonify(success=False, message=str(e)), 400
     except Exception as e:
+        if "connection" in locals():
+            connection.rollback()
+            connection.close()
         return jsonify({
             'success': False,
             'message': f'Error: {str(e)}'
@@ -3423,6 +3487,7 @@ def update_config_user(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/deactivate', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
 def deactivate_user(user_id):
     """
     Desactiva un usuario (no lo elimina)
@@ -3475,6 +3540,7 @@ def deactivate_user(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/activate', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
 def activate_user(user_id):
     """
     Activa un usuario previamente desactivado
@@ -3527,6 +3593,7 @@ def activate_user(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/reset-password', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
 def reset_user_password(user_id):
     """
     Resetea la contraseña de un usuario
@@ -3603,6 +3670,7 @@ def reset_user_password(user_id):
 
 @api_blueprint.route('/config/users/<user_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('users.manage')
 def delete_config_user(user_id):
     """
     Elimina permanentemente un usuario (usar con precaución)
@@ -3656,7 +3724,7 @@ def delete_config_user(user_id):
 
 @api_blueprint.route('/config/permissions', methods=['GET'])
 @jwt_required()
-@require_permission('users.permissions.manage', include_role_permissions=True)
+@require_any_permission('users.permissions.manage', 'users.manage')
 def get_permissions_catalog_endpoint():
     """
     Retorna catálogo de permisos disponibles para asignación.
@@ -3676,7 +3744,7 @@ def get_permissions_catalog_endpoint():
 
 @api_blueprint.route('/config/users/<user_id>/permissions', methods=['GET'])
 @jwt_required()
-@require_permission('users.permissions.manage', include_role_permissions=True)
+@require_any_permission('users.permissions.manage', 'users.manage')
 def get_user_permissions_endpoint(user_id):
     """
     Obtiene permisos de un usuario.
@@ -3701,8 +3769,6 @@ def get_user_permissions_endpoint(user_id):
             }), 500
 
         connection = psycopg2.connect(**config)
-        ensure_permissions_schema(connection)
-        seed_permissions(connection)
         cursor = connection.cursor()
 
         resolved_user_id = user_id
@@ -3740,7 +3806,7 @@ def get_user_permissions_endpoint(user_id):
         cursor.close()
         connection.close()
 
-        effective_permissions = get_user_permission_codes(resolved_user_id, include_role_permissions=False)
+        effective_permissions = get_user_permission_codes(resolved_user_id)
         catalog = get_permission_catalog()
 
         return jsonify({
@@ -3810,7 +3876,7 @@ def set_user_permissions_endpoint(user_id):
         resolved_user_id = user_row[0]
 
         assigned_codes = replace_user_permissions(resolved_user_id, permission_codes)
-        effective_permissions = get_user_permission_codes(resolved_user_id, include_role_permissions=False)
+        effective_permissions = get_user_permission_codes(resolved_user_id)
 
         return jsonify({
             'success': True,
@@ -3839,6 +3905,7 @@ def set_user_permissions_endpoint(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/medical-data', methods=['GET'])
 @jwt_required()
+@require_any_permission('users.manage', 'users.permissions.manage', 'users.impersonate')
 def get_user_medical_data(user_id):
     """
     Obtiene datos medicos de un usuario
@@ -3857,7 +3924,8 @@ def get_user_medical_data(user_id):
 
         cursor.execute(
             """
-            SELECT aclaracion_firma, matricula_nacional, firma_digital, firma_habilitada
+            SELECT aclaracion_firma, matricula_nacional, firma_digital, firma_habilitada,
+                   integration_id_1, sello_digital
             FROM nextris.tbuser_medical_data
             WHERE user_id = %s
             """,
@@ -3875,7 +3943,9 @@ def get_user_medical_data(user_id):
                     'aclaracion_firma': result[0],
                     'matricula_nacional': result[1],
                     'firma_digital': result[2],
-                    'firma_habilitada': bool(result[3])
+                    'firma_habilitada': bool(result[3]),
+                    'integration_id_1': result[4] or '',
+                    'sello_digital': result[5]
                 }
             }), 200
 
@@ -3885,7 +3955,9 @@ def get_user_medical_data(user_id):
                 'aclaracion_firma': '',
                 'matricula_nacional': '',
                 'firma_digital': None,
-                'firma_habilitada': False
+                'firma_habilitada': False,
+                'integration_id_1': '',
+                'sello_digital': None
             }
         }), 200
 
@@ -3898,143 +3970,115 @@ def get_user_medical_data(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/medical-data', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
 def save_user_medical_data(user_id):
-    """
-    Crea o actualiza datos medicos de un usuario
-
-    Body (multipart/form-data):
-    - aclaracion_firma (required)
-    - matricula_nacional (required)
-    - firma_habilitada (optional, true/false)
-    - firma_digital (optional file: png/jpg/jpeg)
-    """
+    """Save medical metadata and optional PNG/JPEG/GIF signature and stamp files."""
+    connection = None
+    cursor = None
+    created_paths = []
+    committed = False
     try:
         aclaracion_firma = request.form.get('aclaracion_firma')
         matricula_nacional = request.form.get('matricula_nacional')
-        firma_habilitada = request.form.get('firma_habilitada', 'false').lower() == 'true'
-
+        enabled = request.form.get('firma_habilitada')
+        if enabled is not None:
+            if enabled.lower() not in ('true', 'false'):
+                return jsonify(success=False, message='firma_habilitada debe ser true o false'), 400
+            enabled = enabled.lower() == 'true'
+        integration_id_1 = request.form.get('integration_id_1', '').strip()
+        if integration_id_1:
+            if (len(integration_id_1) > 100 or not re.fullmatch(r'[0-9]+', integration_id_1)
+                    or int(integration_id_1) <= 0):
+                return jsonify(success=False, message='Rad ID Clínica Parque debe ser un entero mayor que cero (máximo 100 dígitos)'), 400
+            integration_id_1 = str(int(integration_id_1))
         if not aclaracion_firma or not matricula_nacional:
-            return jsonify({
-                'success': False,
-                'message': 'aclaracion_firma y matricula_nacional son requeridos'
-            }), 400
+            return jsonify(success=False, message='aclaracion_firma y matricula_nacional son requeridos'), 400
+
+        # Validate both files before creating any file or changing metadata.
+        uploads = {}
+        for field in ('firma_digital', 'sello_digital'):
+            file = request.files.get(field)
+            if file and file.filename:
+                try:
+                    uploads[field] = validate_medical_image(file.stream, file.filename)
+                except ValueError as exc:
+                    return jsonify(success=False, message=f'{field}: {exc}'), 400
 
         config = get_db_config()
         if not config:
-            return jsonify({
-                'success': False,
-                'message': 'Error de configuracion de base de datos'
-            }), 500
-
+            return jsonify(success=False, message='Error de configuracion de base de datos'), 500
         connection = psycopg2.connect(**config)
         ensure_user_medical_table(connection)
         cursor = connection.cursor()
-
-        cursor.execute("SELECT 1 FROM nextris.tbuser WHERE guid=%s", (user_id,))
+        cursor.execute('SELECT 1 FROM nextris.tbuser WHERE guid=%s', (user_id,))
         if not cursor.fetchone():
-            cursor.close()
-            connection.close()
-            return jsonify({
-                'success': False,
-                'message': 'Usuario no encontrado'
-            }), 404
+            return jsonify(success=False, message='Usuario no encontrado'), 404
 
-        firma_filename = None
-        if 'firma_digital' in request.files:
-            file = request.files['firma_digital']
-            if file and file.filename:
-                allowed_extensions = {'png', 'jpg', 'jpeg'}
-                if '.' not in file.filename:
-                    cursor.close()
-                    connection.close()
-                    return jsonify({
-                        'success': False,
-                        'message': 'Nombre de archivo invalido'
-                    }), 400
+        if integration_id_1:
+            check_rad_id_available(cursor, integration_id_1, user_id=user_id)
 
-                file_extension = file.filename.rsplit('.', 1)[1].lower()
-                if file_extension not in allowed_extensions:
-                    cursor.close()
-                    connection.close()
-                    return jsonify({
-                        'success': False,
-                        'message': 'Tipo de archivo no permitido'
-                    }), 400
-
-                upload_dir = _get_signature_upload_dir()
-                os.makedirs(upload_dir, exist_ok=True)
-
-                safe_name = secure_filename(file.filename)
-                unique_filename = f"{user_id}_{uuid.uuid4().hex}_{safe_name}"
-                firma_path = os.path.join(upload_dir, unique_filename)
-                try:
-                    file.save(firma_path)
-                except PermissionError:
-                    cursor.close()
-                    connection.close()
-                    return jsonify({
-                        'success': False,
-                        'message': f'Sin permisos de escritura en carpeta de firmas: {upload_dir}'
-                    }), 500
-
-                firma_filename = unique_filename
+        filenames = {}
+        if uploads:
+            upload_dir = _get_signature_upload_dir()
+            os.makedirs(upload_dir, exist_ok=True)
+            for field, (content, extension) in uploads.items():
+                filename = f'{uuid.uuid4().hex}_{field}.{extension}'
+                path = os.path.join(upload_dir, filename)
+                # Track before writing so partial writes are also removed on failure.
+                created_paths.append(path)
+                with open(path, 'xb') as stream:
+                    stream.write(content)
+                filenames[field] = filename
 
         cursor.execute(
-            "SELECT 1 FROM nextris.tbuser_medical_data WHERE user_id = %s",
-            (user_id,)
+            """
+            INSERT INTO nextris.tbuser_medical_data AS md
+                (user_id, aclaracion_firma, matricula_nacional, firma_digital,
+                 sello_digital, firma_habilitada, fecha_creacion, fecha_actualizacion)
+            VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                aclaracion_firma = EXCLUDED.aclaracion_firma,
+                matricula_nacional = EXCLUDED.matricula_nacional,
+                firma_digital = COALESCE(EXCLUDED.firma_digital, md.firma_digital),
+                sello_digital = COALESCE(EXCLUDED.sello_digital, md.sello_digital),
+                firma_habilitada = CASE
+                    WHEN %s IS NOT NULL THEN %s
+                    WHEN md.firma_digital IS NULL AND EXCLUDED.firma_digital IS NOT NULL THEN TRUE
+                    ELSE md.firma_habilitada END,
+                fecha_actualizacion = NOW()
+            """,
+            (user_id, aclaracion_firma, matricula_nacional,
+             filenames.get('firma_digital'), filenames.get('sello_digital'),
+             enabled if enabled is not None else bool(filenames.get('firma_digital')),
+             enabled, enabled),
         )
-        exists = cursor.fetchone()
-
-        if exists:
-            if firma_filename:
-                cursor.execute(
-                    """
-                    UPDATE nextris.tbuser_medical_data
-                    SET aclaracion_firma = %s,
-                        matricula_nacional = %s,
-                        firma_digital = %s,
-                        firma_habilitada = %s,
-                        fecha_actualizacion = NOW()
-                    WHERE user_id = %s
-                    """,
-                    (aclaracion_firma, matricula_nacional, firma_filename, firma_habilitada, user_id),
-                )
-            else:
-                cursor.execute(
-                    """
-                    UPDATE nextris.tbuser_medical_data
-                    SET aclaracion_firma = %s,
-                        matricula_nacional = %s,
-                        firma_habilitada = %s,
-                        fecha_actualizacion = NOW()
-                    WHERE user_id = %s
-                    """,
-                    (aclaracion_firma, matricula_nacional, firma_habilitada, user_id),
-                )
-        else:
+        if 'integration_id_1' in request.form:
             cursor.execute(
-                """
-                INSERT INTO nextris.tbuser_medical_data
-                    (user_id, aclaracion_firma, matricula_nacional, firma_digital, firma_habilitada, fecha_creacion, fecha_actualizacion)
-                VALUES (%s, %s, %s, %s, %s, NOW(), NOW())
-                """,
-                (user_id, aclaracion_firma, matricula_nacional, firma_filename, firma_habilitada),
+                'UPDATE nextris.tbuser_medical_data SET integration_id_1 = %s WHERE user_id = %s',
+                (integration_id_1 or None, user_id),
             )
-
         connection.commit()
-        cursor.close()
-        connection.close()
-
-        return jsonify({
-            'success': True,
-            'message': 'Datos medicos guardados correctamente'
-        }), 200
-
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'message': f'Error: {str(e)}'
-        }), 500
+        committed = True
+        return jsonify(success=True, message='Datos medicos guardados correctamente'), 200
+    except ValueError as error:
+        return jsonify(success=False, message=str(error)), 400
+    except Exception:
+        return jsonify(success=False, message='No se pudieron guardar los datos médicos'), 500
+    finally:
+        try:
+            if connection and not committed:
+                connection.rollback()
+        finally:
+            if cursor:
+                cursor.close()
+            if connection:
+                connection.close()
+            if not committed:
+                for path in created_paths:
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
 
 
 # ====================================================================
@@ -4043,6 +4087,7 @@ def save_user_medical_data(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/locations', methods=['GET'])
 @jwt_required()
+@require_any_permission('users.manage', 'users.permissions.manage', 'users.impersonate')
 def get_config_user_locations(user_id):
     """
     Obtiene las ubicaciones asociadas a un usuario
@@ -4109,6 +4154,7 @@ def get_config_user_locations(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/locations', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('users.manage')
 def set_config_user_locations(user_id):
     """
     Reemplaza las ubicaciones asociadas a un usuario
@@ -4214,6 +4260,7 @@ def set_config_user_locations(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/locations', methods=['POST'])
 @jwt_required()
+@require_permission('users.manage')
 def add_user_location(user_id):
     """
     Crea la relación entre un usuario y una ubicación
@@ -4319,6 +4366,7 @@ def add_user_location(user_id):
 
 @api_blueprint.route('/config/users/<user_id>/locations/<location_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('users.manage')
 def remove_user_location(user_id, location_id):
     """
     Elimina la relación entre un usuario y una ubicación
@@ -4414,7 +4462,8 @@ def get_roles():
         for row in results:
             roles.append({
                 'guid': row[0],
-                'description': row[1]
+                'description': row[1],
+                'default_permissions': get_default_permissions_for_role(row[1]),
             })
         
         return jsonify({
@@ -4436,31 +4485,59 @@ def get_roles():
 @api_blueprint.route('/config/patients', methods=['GET'])
 @jwt_required()
 def get_config_patients():
+    """Lista paginada: page, per_page (1-100), include_inactive,
+    column_filters (JSON), sort_column y sort_direction (asc/desc).
+    Devuelve data, total, page, per_page y pages sin cargar la lista completa.
     """
-    Obtiene todos los pacientes del sistema
-    
-    Query Parameters:
-    - include_inactive: true/false (opcional, default: false)
-    
-    Returns:
-    {
-        "success": true,
-        "data": [
-            {
-                "guid": "...",
-                "name": "...",
-                "national_code": "...",
-                "birthdate": "...",
-                "username": "...",
-                "status": "...",
-                "last_login": "..."
-            }
-        ]
-    }
-    """
+    connection = None
     try:
         include_inactive = request.args.get('include_inactive', 'false').lower() == 'true'
-        
+        try:
+            page = int(request.args.get('page', '1'))
+            per_page = int(request.args.get('per_page', '8'))
+            column_filters = json.loads(request.args.get('column_filters', '{}'))
+        except (ValueError, TypeError):
+            return jsonify({'success': False, 'message': 'Paginación o filtros inválidos'}), 400
+        if page < 1 or not 1 <= per_page <= 100:
+            return jsonify({'success': False, 'message': 'page debe ser positivo y per_page debe estar entre 1 y 100'}), 400
+
+        # Solo estas expresiones pueden formar parte del SQL dinámico.
+        columns = {
+            'username': 'p.username',
+            'name': "CONCAT(dp.surname, ' ', dp.name)",
+            'national_number': 'dp.nationalcode',
+            'email': 'dp.email',
+            'phone': 'dp.phone',
+            'birthdate': 'dp.birthdate',
+            'gender': 'dp.sexcode',
+            'is_active': "(LOWER(p.status::text) IN ('active', '1', 'true', 'activo'))",
+        }
+        if not isinstance(column_filters, dict) or any(
+            key not in columns or not isinstance(value, str)
+            for key, value in column_filters.items()
+        ):
+            return jsonify({'success': False, 'message': 'Filtros de columna inválidos'}), 400
+        sort_column = request.args.get('sort_column', '')
+        sort_direction = request.args.get('sort_direction', 'asc').lower()
+        if (sort_column and sort_column not in columns) or sort_direction not in ('asc', 'desc'):
+            return jsonify({'success': False, 'message': 'Ordenamiento inválido'}), 400
+
+        conditions = [] if include_inactive else ["p.status = 'Active'"]
+        params = []
+        for key, value in column_filters.items():
+            value = value.strip()
+            if value:
+                conditions.append(f"{columns[key]}::text ILIKE %s")
+                # Coincidencia literal como en el filtro de la tabla, sin comodines del usuario.
+                value = value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                params.append(f'%{value}%')
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        source = """
+            FROM nextris.tbuser_patient p
+            LEFT JOIN nextris.datapatient dp ON dp.guid = p.datapatient_id
+        """
+        order = f'{columns[sort_column]} {sort_direction.upper()} NULLS LAST, p.guid ASC' if sort_column else 'p.guid ASC'
+
         config = get_db_config()
         if not config:
             return jsonify({
@@ -4469,31 +4546,21 @@ def get_config_patients():
             }), 500
         
         connection = psycopg2.connect(**config)
-        cursor = connection.cursor()
-        
-        if include_inactive:
-            query = """
+        with connection.cursor() as cursor:
+            # El conteo no necesita unir datos personales cuando no hay filtros.
+            count_source = source if params else 'FROM nextris.tbuser_patient p'
+            cursor.execute(f'SELECT COUNT(*) {count_source} {where}', params)
+            total = cursor.fetchone()[0]
+            pages = (total + per_page - 1) // per_page
+            page = min(page, max(1, pages))
+            cursor.execute(f"""
                 SELECT p.guid, CONCAT(dp.surname, ' ', dp.name) as name, 
                        dp.nationalcode, dp.birthdate, p.username, p.status, p.lastlogin
-                FROM nextris.tbuser_patient as p
-                LEFT JOIN nextris.datapatient dp on dp.guid=p.datapatient_id
-                ORDER BY p.guid ASC
-            """
-        else:
-            query = """
-                SELECT p.guid, CONCAT(dp.surname, ' ', dp.name) as name, 
-                       dp.nationalcode, dp.birthdate, p.username, p.status, p.lastlogin
-                FROM nextris.tbuser_patient as p
-                LEFT JOIN nextris.datapatient dp on dp.guid=p.datapatient_id
-                WHERE p.status = 'Active'
-                ORDER BY p.guid ASC
-            """
-        
-        cursor.execute(query)
-        results = cursor.fetchall()
-        
-        cursor.close()
-        connection.close()
+                {source} {where}
+                ORDER BY {order}
+                LIMIT %s OFFSET %s
+            """, [*params, per_page, (page - 1) * per_page])
+            results = cursor.fetchall()
         
         patients = []
         for row in results:
@@ -4504,12 +4571,17 @@ def get_config_patients():
                 'birthdate': row[3].strftime('%d/%m/%Y') if row[3] else None,
                 'username': row[4],
                 'status': row[5],
+                'is_active': str(row[5]).lower() in ('active', '1', 'true', 'activo'),
                 'last_login': row[6].isoformat() if row[6] else None
             })
         
         return jsonify({
             'success': True,
-            'data': patients
+            'data': patients,
+            'total': total,
+            'page': page,
+            'per_page': per_page,
+            'pages': pages,
         }), 200
         
     except Exception as e:
@@ -4517,6 +4589,9 @@ def get_config_patients():
             'success': False,
             'message': f'Error: {str(e)}'
         }), 500
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 @api_blueprint.route('/config/patients/<patient_id>', methods=['GET'])
@@ -4620,6 +4695,7 @@ def get_config_patient(patient_id):
 
 @api_blueprint.route('/config/patients', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_config_patient():
     """
     Crea un nuevo paciente
@@ -4775,6 +4851,7 @@ def create_config_patient():
 
 @api_blueprint.route('/config/patients/<patient_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_config_patient(patient_id):
     """
     Actualiza un paciente existente
@@ -4900,6 +4977,7 @@ def update_config_patient(patient_id):
 
 @api_blueprint.route('/config/patients/<patient_id>/deactivate', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def deactivate_patient(patient_id):
     """
     Desactiva un paciente
@@ -4952,6 +5030,7 @@ def deactivate_patient(patient_id):
 
 @api_blueprint.route('/config/patients/<patient_id>/activate', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def activate_patient(patient_id):
     """
     Activa un paciente. Si no tiene usuario portal, lo crea automáticamente.
@@ -5062,6 +5141,7 @@ def activate_patient(patient_id):
 
 @api_blueprint.route('/config/patients/<patient_id>/reset-password', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def reset_patient_password(patient_id):
     """
     Resetea la contraseña de un paciente
@@ -5306,6 +5386,7 @@ def get_requesting_physician(physician_id):
 
 @api_blueprint.route('/config/requesting-physicians', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_requesting_physician():
     """
     Crea un nuevo médico solicitante
@@ -5437,6 +5518,7 @@ def create_requesting_physician():
 
 @api_blueprint.route('/config/requesting-physicians/<physician_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_requesting_physician(physician_id):
     """
     Actualiza un médico solicitante existente
@@ -5583,6 +5665,7 @@ def update_requesting_physician(physician_id):
 
 @api_blueprint.route('/config/requesting-physicians/<physician_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_requesting_physician(physician_id):
     """
     Elimina un médico solicitante
@@ -5744,6 +5827,7 @@ def get_physician_schedules():
 
 @api_blueprint.route('/config/physician-schedules', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_physician_schedule():
     """
     Crea una nueva agenda para un médico
@@ -5898,6 +5982,7 @@ def create_physician_schedule():
 
 @api_blueprint.route('/config/physician-schedules/<schedule_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_physician_schedule(schedule_id):
     """
     Actualiza una agenda de médico existente
@@ -6063,6 +6148,7 @@ def update_physician_schedule(schedule_id):
 
 @api_blueprint.route('/config/physician-schedules/<schedule_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_physician_schedule(schedule_id):
     """
     Elimina una agenda de médico
@@ -6185,6 +6271,7 @@ def get_physician_study_groups(physician_id):
 
 @api_blueprint.route('/config/physicians/<physician_id>/study-groups', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def add_physician_study_group(physician_id):
     """
     Agrega un grupo de estudio a un médico
@@ -6304,6 +6391,7 @@ def add_physician_study_group(physician_id):
 
 @api_blueprint.route('/config/physicians/<physician_id>/study-groups/<relation_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def remove_physician_study_group(physician_id, relation_id):
     """
     Elimina un grupo de estudio de un médico
@@ -6427,6 +6515,7 @@ def get_insurances():
 
 @api_blueprint.route('/config/insurances', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def create_insurance():
     """
     Crea una nueva obra social
@@ -6500,6 +6589,7 @@ def create_insurance():
 
 @api_blueprint.route('/config/insurances/<insurance_id>', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_insurance(insurance_id):
     """
     Actualiza una obra social existente
@@ -6589,6 +6679,7 @@ def update_insurance(insurance_id):
 
 @api_blueprint.route('/config/insurances/<insurance_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def delete_insurance(insurance_id):
     """
     Elimina una obra social y sus relaciones con ubicaciones
@@ -6711,6 +6802,7 @@ def get_insurance_locations(insurance_id):
 
 @api_blueprint.route('/config/insurances/<insurance_id>/locations', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def add_insurance_location(insurance_id):
     """
     Agrega una relación entre una obra social y una ubicación
@@ -6804,6 +6896,7 @@ def add_insurance_location(insurance_id):
 
 @api_blueprint.route('/config/insurances/<insurance_id>/locations', methods=['PUT', 'PATCH'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def set_insurance_locations(insurance_id):
     """
     Reemplaza las ubicaciones asociadas a una obra social
@@ -6910,6 +7003,7 @@ def set_insurance_locations(insurance_id):
 
 @api_blueprint.route('/config/insurances/<insurance_id>/locations/<relation_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def remove_insurance_location(insurance_id, relation_id):
     """
     Elimina la relación entre una obra social y una ubicación
@@ -6987,6 +7081,7 @@ def get_app_config_endpoint():
 
 @api_blueprint.route('/app-config', methods=['PUT'])
 @jwt_required()
+@require_permission('tabs.config.view')
 def update_app_config_endpoint():
     try:
         data = request.get_json()
@@ -7032,7 +7127,7 @@ def get_user_modules():
         cursor.execute("""
             SELECT code FROM nextris.ismodule WHERE is_active = TRUE
         """)
-        module_codes = [row[0] for row in cursor.fetchall()]
+        module_codes = [row[0] for row in cursor.fetchall() if row[0] not in DISABLED_MODULES]
         
         # Obtener locations del usuario
         cursor.execute("""
@@ -7047,6 +7142,7 @@ def get_user_modules():
             'success': True,
             'data': {
                 'module_codes': module_codes,
+                'disabled_modules': sorted(DISABLED_MODULES),
                 'facility_ids': facility_ids,
                 'user_facilities_count': len(facility_ids),
                 'total_facilities': len(facility_ids),

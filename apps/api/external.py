@@ -2,10 +2,13 @@
 """
 API Externa para NextRIS
 Endpoints para recibir pacientes, reportes e imágenes desde sistemas externos.
-No requiere autenticación JWT.
+Requiere el token Bearer de la integración externa.
 """
 
 from flask import jsonify, request
+from functools import wraps
+from hmac import compare_digest
+import os
 import psycopg2
 import uuid
 import json
@@ -13,6 +16,25 @@ from datetime import datetime
 from apps.api import api_blueprint
 from apps.authentication.util import hash_pass
 from apps.services.report_fields import normalize_report_payload
+
+
+def require_external_api_token(handler):
+    @wraps(handler)
+    def authenticated(*args, **kwargs):
+        expected = os.getenv('EXTERNAL_API_TOKEN', '')
+        authorization = request.authorization
+        if (expected and authorization and authorization.type == 'bearer'
+                and authorization.token and compare_digest(
+                    authorization.token.encode('utf-8'), expected.encode('utf-8'))):
+            return handler(*args, **kwargs)
+
+        return (
+            jsonify(success=False, message='Token de integración requerido o inválido'),
+            401,
+            {'WWW-Authenticate': 'Bearer'},
+        )
+
+    return authenticated
 
 
 def get_db_config():
@@ -298,6 +320,7 @@ def log_external_call(cursor, endpoint, method, payload, patient_guid,
 # =============================================================
 
 @api_blueprint.route('/external/receive-study', methods=['POST'])
+@require_external_api_token
 def external_receive_study():
     """
     Recibe un paciente, examen, reporte y opcionalmente un study_uid
@@ -502,6 +525,7 @@ def external_receive_study():
 # =============================================================
 
 @api_blueprint.route('/external/logs', methods=['GET'])
+@require_external_api_token
 def external_logs():
     """
     Consulta el historial de llamadas a la API externa.
@@ -618,6 +642,7 @@ def external_logs():
 # =============================================================
 
 @api_blueprint.route('/external/logs/<request_id>', methods=['GET'])
+@require_external_api_token
 def external_log_detail(request_id):
     """
     Obtiene el detalle de una llamada específica por request_id.

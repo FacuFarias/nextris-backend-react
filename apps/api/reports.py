@@ -4,15 +4,16 @@ API REST para gestión de reportes médicos y plantillas predefinidas
 Endpoints para CRUD de reportes, plantillas y generación de PDFs
 """
 
-from flask import request, jsonify, send_file
+from flask import current_app, request, jsonify, send_file
 from flask_jwt_extended import jwt_required, get_jwt, get_jwt_identity
 import psycopg2
 from apps.api import api_blueprint
-from apps.api.permissions import get_user_permission_codes, require_permission
+from apps.api.permissions import get_user_permission_codes, require_any_permission, require_permission
 import uuid
 import os
 import re
 import html
+import json
 from decimal import Decimal, InvalidOperation
 from datetime import timezone
 from apps.services.report_fields import (
@@ -21,6 +22,7 @@ from apps.services.report_fields import (
     legacy_aliases,
     merge_template_study_reason,
     normalize_report_payload,
+    remove_indicative_brackets,
 )
 from apps.services.clinicaparque_workflow import (
     WORKFLOW_ALREADY_READ,
@@ -29,7 +31,26 @@ from apps.services.clinicaparque_workflow import (
     apply_cancel,
     ensure_workflow_schema,
 )
+from apps.services.worklist_expression import ExpressionError, compile_worklist_expression
 VALID_REPORT_TYPES = {'simple', 'inteligente'}
+
+CANCELLED_EXAM_CONDITION = """(
+    COALESCE(e.clinicaparque_workflow_state, 'pending') = 'cancelled'
+    OR LOWER(COALESCE(e.Status, '')) IN ('cancelled', 'canceled')
+)"""
+PRELIMINARY_REPORT_CONDITION = f"""(
+    COALESCE(e.IsReported, 0) = 0
+    AND COALESCE(e.clinicaparque_workflow_state, 'pending') = 'pending'
+    AND NOT {CANCELLED_EXAM_CONDITION}
+    AND EXISTS (
+        SELECT 1 FROM nextris.tbreport draft
+        WHERE draft.IdExamination = e.Guid AND draft.WasSaved IS TRUE
+    )
+)"""
+URGENT_EXAM_CONDITION = """EXISTS (
+    SELECT 1 FROM nextris.isseverity severity
+    WHERE severity.guid = e.idseverity AND severity.description ~* 'urgente'
+)"""
 
 # Flags para ejecutar migraciones de esquema solo una vez por ciclo de vida del proceso
 _schema_report_type_ensured = False
@@ -512,31 +533,9 @@ def _select_predefined_template_for_exam(
 
 
 def _render_report_pdf_response(exam_id):
-    """Renderiza un informe firmado en memoria y crea la respuesta HTTP."""
-    from io import BytesIO
-    from apps.services.report_pdf_service import ReportPdfNotAvailable, render_report_pdf
-
-    try:
-        rendered = render_report_pdf(exam_id)
-    except ReportPdfNotAvailable:
-        return jsonify({
-            'success': False,
-            'message': 'Informe PDF no disponible',
-            'code': 'REPORT_NOT_AVAILABLE',
-        }), 404
-    except Exception as error:
-        return jsonify({'success': False, 'message': f'Error generando PDF: {error}'}), 500
-
-    as_attachment = request.args.get('download', '').lower() in ('1', 'true', 'yes', 'on')
-    response = send_file(
-        BytesIO(rendered.content),
-        as_attachment=as_attachment,
-        download_name=rendered.filename,
-        mimetype='application/pdf',
-        max_age=0,
-    )
-    response.headers['Cache-Control'] = 'no-store'
-    return response
+    """Compatibility for old report URLs: open the external HTML reader."""
+    from apps.services.report_view_service import report_view_response
+    return report_view_response(exam_id)
 
 
 def _normalize_placeholder_key(raw_value):
@@ -1309,7 +1308,23 @@ def _collect_placeholder_candidates(content):
 # ENDPOINTS PARA REDACCIÓN DE INFORMES
 # ====================================================================
 
-@api_blueprint.route('/examinations/for-reporting', methods=['GET'])
+def invalid_worklist_expression(error):
+    return jsonify(success=False, message=str(error), position=error.position), 400
+
+
+@api_blueprint.route('/examinations/for-reporting/validate-expression', methods=['POST'])
+@jwt_required()
+@require_permission('tabs.worklist.view')
+def validate_worklist_expression():
+    data = request.get_json(silent=True)
+    try:
+        compile_worklist_expression(data.get('advanced_expression') if isinstance(data, dict) else None)
+    except ExpressionError as error:
+        return invalid_worklist_expression(error)
+    return jsonify(success=True), 200
+
+
+@api_blueprint.route('/examinations/for-reporting', methods=['GET', 'POST'])
 @jwt_required()
 @require_permission('tabs.worklist.view', include_role_permissions=True)
 def get_examinations_for_reporting():
@@ -1321,7 +1336,10 @@ def get_examinations_for_reporting():
     - status (optional): Filtrar por estado (default: todos)
     - show_reported (optional): true para incluir exámenes reportados (isreported=1)
     - show_ready (optional): true para incluir exámenes listos para reportar (isreported=0)
+    - show_only_with_preliminary (optional): true para mostrar solo informes guardados sin firmar
+    - show_only_urgent (optional): true para mostrar solo estudios urgentes
     - assigned_to_me (optional): true para mostrar solo exámenes asignados al usuario actual
+    - patient_id_exact (optional): Patient ID externo exacto del paciente
     - modality_id (optional): GUID de la modalidad o GUIDs separados por coma
     - body_part_id (optional): GUID de la parte del cuerpo
     - study_group_id (optional): GUID del grupo de estudio
@@ -1339,6 +1357,7 @@ def get_examinations_for_reporting():
                 "guid": "uuid",
                 "patient_name": "nombre completo",
                 "patient_id": "Patient ID externo",
+                "patient_guid": "GUID interno del paciente",
                 "patient_dni": "dni",
                 "study_type": "descripción",
                 "admission_number": "ADM001",
@@ -1365,6 +1384,16 @@ def get_examinations_for_reporting():
         "per_page": 50
     }
     """
+    expression_sql, expression_params = '', []
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        try:
+            expression_sql, expression_params = compile_worklist_expression(
+                data.get('advanced_expression') if isinstance(data, dict) else None
+            )
+        except ExpressionError as error:
+            return invalid_worklist_expression(error)
+
     try:
         user_id = get_jwt_identity()
         
@@ -1389,7 +1418,12 @@ def get_examinations_for_reporting():
         show_no_image = request.args.get('show_no_image', 'false').lower() == 'true'
         show_without_order = request.args.get('show_without_order', 'false').lower() == 'true'
         show_only_with_notes = request.args.get('show_only_with_notes', 'false').lower() == 'true'
+        show_only_with_preliminary = request.args.get('show_only_with_preliminary', 'false').lower() == 'true'
+        show_only_urgent = request.args.get('show_only_urgent', 'false').lower() == 'true'
+        show_cancelled = request.args.get('show_cancelled', 'false').lower() == 'true'
         search = request.args.get('search', '').strip()
+        # Identificador externo exacto para acciones sobre "este paciente".
+        patient_id_exact = request.args.get('patient_id_exact', '').strip()
         flag_filter = [value.strip().lower() for value in request.args.get('flag_filter', '').split(',') if value.strip()]
         date_range = request.args.get('date_range', 'all').strip().lower()
         date_field = request.args.get('date_field', 'admision').strip().lower()
@@ -1426,6 +1460,19 @@ def get_examinations_for_reporting():
             # Ninguno activo: no mostrar nada
             reported_filter = "AND 1=0"
         
+        # Cancelados se incluyen sólo mediante su opción explícita, independientemente
+        # de los filtros de lectura/finalización.
+        regular_condition = reported_filter.removeprefix('AND ').strip() or 'TRUE'
+        reported_filter = f"AND ((NOT {CANCELLED_EXAM_CONDITION} AND ({regular_condition}))"
+        if show_cancelled:
+            reported_filter += f" OR {CANCELLED_EXAM_CONDITION}"
+        reported_filter += ")"
+        if show_only_with_preliminary:
+            reported_filter = f"AND {PRELIMINARY_REPORT_CONDITION}"
+
+        worklist_status = f"CASE WHEN {PRELIMINARY_REPORT_CONDITION} THEN 'Preliminar' ELSE e.Status END"
+        facility_join = 'LEFT JOIN nextris.tbfacility fac ON fac.guid = loc.facility_id' if expression_sql else ''
+
         base_query = f"""
             SELECT e.Guid, 
                    CONCAT_WS(', ', NULLIF(TRIM(dp.Surname), ''), NULLIF(TRIM(dp.Name), '')) as patient_name,
@@ -1439,14 +1486,8 @@ def get_examinations_for_reporting():
                    COALESCE(e.IsReported, 0) as is_reported,
                    COALESCE(e.IsExecuted, 0) as is_executed,
                    COALESCE(e.isimage, 0) as is_image,
-                   e.studyinstanceuid,
-                   (
-                       SELECT COUNT(*)
-                       FROM public.instance dicom_instance
-                       JOIN public.series dicom_series ON dicom_series.pk = dicom_instance.series_fk
-                       JOIN public.study dicom_study ON dicom_study.pk = dicom_series.study_fk
-                       WHERE dicom_study.study_iuid = e.studyinstanceuid
-                   ) as num_instances,
+                   COALESCE(nextris.available_study_for_exam(e.guid), e.studyinstanceuid) AS studyinstanceuid,
+                   nextris.available_image_count_for_exam(e.guid) as num_instances,
                    eq.Description as equipment,
                    loc.name as location,
                    e.assignto,
@@ -1520,11 +1561,15 @@ def get_examinations_for_reporting():
                    ,ps.study_date AS study_date
                    ,ps.study_time AS study_time
                    ,ps.created_time AS arrival_time
+                   ,{PRELIMINARY_REPORT_CONDITION} AS has_preliminary_report
+                   ,dp.Guid AS patient_guid
+                   ,{URGENT_EXAM_CONDITION} AS is_urgent
              FROM nextris.tbexamination e
             LEFT JOIN nextris.datapatient dp ON e.IdPatient = dp.Guid
             LEFT JOIN nextris.isstudytype st ON e.studytype_id = st.Guid
             LEFT JOIN nextris.isequipment eq ON e.IdEquipment = eq.Guid
             LEFT JOIN nextris.tblocation loc ON COALESCE(e.location_id, eq.location_id) = loc.guid
+            {facility_join}
             LEFT JOIN nextris.tbreport rep ON e.Guid = rep.IdExamination
             LEFT JOIN public.study ps ON ps.study_iuid = e.studyinstanceuid
             LEFT JOIN nextris.ismodality mod ON st.modality_id = mod.guid
@@ -1572,6 +1617,11 @@ def get_examinations_for_reporting():
         # La instalación utiliza una única ubicación. La ubicación se
         # conserva para mostrarla, pero no restringe los resultados.
         params = [user_id]
+        if show_only_urgent:
+            base_query += f" AND {URGENT_EXAM_CONDITION}"
+        if expression_sql:
+            base_query += f' AND {expression_sql}'
+            params.extend(expression_params)
         
         # Aplicar filtro de estado si se proporciona
         if status_filter:
@@ -1597,6 +1647,10 @@ def get_examinations_for_reporting():
                 )
             """
             params.extend([search_pattern] * 6)
+
+        if patient_id_exact:
+            base_query += " AND LOWER(BTRIM(COALESCE(dp.patientid, ''))) = LOWER(%s)"
+            params.append(patient_id_exact)
 
         # Por defecto solo se muestran estudios que tienen imágenes. La opción
         # "Incluir sin imágenes" habilita explícitamente ambos grupos.
@@ -1660,6 +1714,34 @@ def get_examinations_for_reporting():
             base_query += " AND st.studygroup_id = %s"
             params.append(study_group_id)
 
+        # Filtrar en SQL antes de contar y paginar, usando únicamente expresiones permitidas.
+        try:
+            column_filters = json.loads(request.args.get('column_filters', '{}'))
+        except (ValueError, TypeError):
+            return jsonify({'success': False, 'message': 'Filtros de columna inválidos'}), 400
+        if not isinstance(column_filters, dict) or any(not isinstance(value, str) for value in column_filters.values()):
+            return jsonify({'success': False, 'message': 'Filtros de columna inválidos'}), 400
+        filter_columns = {
+            'patient_name': "CONCAT_WS(', ', NULLIF(TRIM(dp.Surname), ''), NULLIF(TRIM(dp.Name), ''))",
+            'patient_id': 'dp.patientid',
+            'patient_dni': 'dp.nationalcode',
+            'assignto_name': "COALESCE(NULLIF(TRIM(CONCAT(COALESCE(ua.name, ''), ' ', COALESCE(ua.surname, ''))), ''), ua.username, 'Sin asignar')",
+            'study_type': 'st.Description',
+            'template_name': 'resolved_template.template_name',
+            'status': worklist_status,
+            'workflow_state': "COALESCE(e.clinicaparque_workflow_state, 'pending')",
+            'admission_number': 'e.AdmisionNumber',
+            'accession_number': 'e.LocalAcc',
+            'created_on': 'e.CreatedOn',
+            'report_date': 'e.reportdate',
+            'num_instances': 'nextris.available_image_count_for_exam(e.guid)',
+        }
+        for key, value in column_filters.items():
+            expression = filter_columns.get(key)
+            if expression and value.strip():
+                base_query += f" AND STRPOS(LOWER(COALESCE(CAST({expression} AS TEXT), '')), LOWER(%s)) > 0"
+                params.append(value.strip())
+
         # Contar total
         count_query = f"SELECT COUNT(*) FROM ({base_query}) AS count_table"
         cursor.execute(count_query, params)
@@ -1672,7 +1754,7 @@ def get_examinations_for_reporting():
             'patient_dni': 'dp.nationalcode',
             'assignto_name': 'assignto_name',
             'study_type': 'st.Description',
-            'status': 'e.Status',
+            'status': worklist_status,
             'admission_number': 'e.AdmisionNumber',
             'accession_number': 'e.LocalAcc',
             'created_on': 'e.CreatedOn',
@@ -1680,6 +1762,9 @@ def get_examinations_for_reporting():
             'num_instances': 'num_instances',
             'report_date': 'e.reportdate',
             'template_name': 'resolved_template.template_name',
+            'study_date': 'ps.study_date',
+            'arrival_time': 'ps.created_time',
+            'workflow_state': "COALESCE(e.clinicaparque_workflow_state, 'pending')",
         }
         sort_expression = sort_columns.get(sort_column, 'e.CreatedOn')
         direction = 'ASC' if sort_direction == 'asc' else 'DESC'
@@ -1750,6 +1835,9 @@ def get_examinations_for_reporting():
                 'study_date': row[50] or None,
                 'study_time': row[51] or None,
                 'arrival_time': row[52].isoformat() if row[52] else None,
+                 'has_preliminary_report': row[53],
+                 'patient_guid': str(row[54]) if row[54] else None,
+                 'is_urgent': row[55],
              })
         
         cursor.close()
@@ -1770,6 +1858,53 @@ def get_examinations_for_reporting():
             'success': False,
             'message': f'Error: {str(e)}'
         }), 500
+
+
+@api_blueprint.route('/examinations/<exam_id>/priority', methods=['PATCH'])
+@jwt_required()
+@require_permission('tabs.worklist.view')
+@require_any_permission('reports.write', 'worklist.confirm_execute')
+def update_examination_priority(exam_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('is_urgent'), bool):
+        return jsonify(success=False, message='is_urgent debe ser verdadero o falso'), 400
+
+    config = get_db_config()
+    if not config:
+        return jsonify(success=False, message='Error de configuración de base de datos'), 500
+
+    connection = None
+    try:
+        connection = psycopg2.connect(**config)
+        with connection, connection.cursor() as cursor:
+            severity_guid = None  # Rutina usa NULL, igual que las órdenes de Clínica Parque.
+            if data['is_urgent']:
+                cursor.execute("""
+                    SELECT guid FROM nextris.isseverity
+                    WHERE description ILIKE %s
+                    ORDER BY (lower(btrim(description)) = 'urgente') DESC, guid
+                    LIMIT 1
+                """, ('%urgente%',))
+                severity = cursor.fetchone()
+                if not severity:
+                    return jsonify(success=False, message='La prioridad Urgente no está configurada'), 503
+                severity_guid = severity[0]
+
+            cursor.execute("""
+                UPDATE nextris.tbexamination SET idseverity = %s
+                WHERE guid = %s
+                RETURNING guid
+            """, (severity_guid, exam_id))
+            if not cursor.fetchone():
+                return jsonify(success=False, message='Estudio no encontrado'), 404
+
+        return jsonify(success=True, data={'is_urgent': data['is_urgent']}), 200
+    except psycopg2.Error:
+        current_app.logger.exception('Error al actualizar la prioridad del estudio')
+        return jsonify(success=False, message='No se pudo actualizar la prioridad del estudio'), 500
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 @api_blueprint.route('/examinations/<exam_id>/confirm-study', methods=['POST'])
@@ -2504,6 +2639,12 @@ def update_examination_report(exam_id):
         admission_number = exam[1]
         already_reported = bool(exam[2])
         workflow_state = exam[3] or 'pending'
+        if already_reported or mark_as_reported:
+            cleaned = remove_indicative_brackets(normalized)
+            normalized = {key: cleaned[key] for key in normalized}
+            study_reason = normalized.get('study_reason')
+            content = normalized.get('content')
+            conclusion = normalized.get('conclusion')
         if workflow_state == 'already_read':
             cursor.close()
             connection.close()
@@ -3398,7 +3539,7 @@ def save_report(exam_id):
         cursor = connection.cursor()
         cursor.execute(
             """
-            SELECT COALESCE(clinicaparque_workflow_state, 'pending')
+            SELECT COALESCE(clinicaparque_workflow_state, 'pending'), COALESCE(isreported, 0)
             FROM nextris.tbexamination WHERE guid = %s
             """,
             (exam_id,),
@@ -3416,6 +3557,12 @@ def save_report(exam_id):
             cursor.close()
             connection.close()
             return jsonify({'success': False, 'message': 'El estudio está cancelado y no puede redactarse', 'code': 'STUDY_CANCELLED'}), 409
+
+        if workflow[1]:
+            normalized = remove_indicative_brackets(normalized)
+            study_reason = normalized['study_reason']
+            content = normalized['content']
+            conclusion = normalized['conclusion']
         
         query = """
             UPDATE nextris.tbreport 
@@ -3490,6 +3637,12 @@ def get_next_exam():
 
         show_ready = as_bool(data.get('show_ready'), True)
         show_reported = as_bool(data.get('show_reported'), False)
+        show_only_with_preliminary = as_bool(data.get('show_only_with_preliminary'))
+        show_only_urgent = as_bool(data.get('show_only_urgent'))
+        try:
+            expression_sql, expression_params = compile_worklist_expression(data.get('advanced_expression', ''))
+        except ExpressionError as error:
+            return invalid_worklist_expression(error)
         assigned_to_me = as_bool(data.get('assigned_to_me'), False)
         show_no_image = as_bool(data.get('show_no_image'), False)
         show_without_order = as_bool(data.get('show_without_order'), False)
@@ -3526,7 +3679,9 @@ def get_next_exam():
             return jsonify({'success': False, 'message': 'El estudio está cancelado y no puede seleccionar el siguiente examen', 'code': 'STUDY_CANCELLED'}), 409
         
         # Aplicar el mismo filtro de reportado que en la lista
-        if show_reported and show_ready:
+        if show_only_with_preliminary:
+            reported_filter = f"AND {PRELIMINARY_REPORT_CONDITION}"
+        elif show_reported and show_ready:
             reported_filter = ""
         elif show_reported:
             reported_filter = "AND (e.IsReported = 1 OR e.clinicaparque_workflow_state IN ('cancelled', 'already_read'))"
@@ -3535,10 +3690,18 @@ def get_next_exam():
         else:
             reported_filter = "AND 1=0"
         
+        expression_joins = """
+            LEFT JOIN nextris.tbfacility fac ON fac.guid = loc.facility_id
+            LEFT JOIN public.study ps ON ps.study_iuid = e.studyinstanceuid
+            LEFT JOIN nextris.ismodality mod ON st.modality_id = mod.guid
+            LEFT JOIN nextris.isstudytypegroup sg ON st.studygroup_id = sg.guid
+            LEFT JOIN nextris.isanatomicalpart bp ON st.bodypart_id = bp.guid
+        """ if expression_sql else ''
+
         # Query para obtener el siguiente examen
         query = f"""
             SELECT e.Guid, 
-                   e.studyinstanceuid,
+                   COALESCE(nextris.available_study_for_exam(e.guid), e.studyinstanceuid) AS studyinstanceuid,
                    CONCAT_WS(', ', NULLIF(TRIM(dp.Surname), ''), NULLIF(TRIM(dp.Name), '')) as patient_name,
                    dp.nationalcode,
                    st.Description as study_type,
@@ -3549,12 +3712,18 @@ def get_next_exam():
             LEFT JOIN nextris.isstudytype st ON e.studytype_id = st.Guid
             LEFT JOIN nextris.isequipment eq ON e.IdEquipment = eq.Guid
             LEFT JOIN nextris.tblocation loc ON COALESCE(e.location_id, eq.location_id) = loc.guid
+            {expression_joins}
             WHERE e.Guid != %s
             AND (e.blockby IS NULL OR e.blockby::text = %s)
             {reported_filter}
         """
         
         params = [current_exam_id, str(user_id)]
+        if show_only_urgent:
+            query += f" AND {URGENT_EXAM_CONDITION}"
+        if expression_sql:
+            query += f' AND {expression_sql}'
+            params.extend(expression_params)
 
         if not show_no_image:
             query += ' AND COALESCE(e.isimage, 0) = 1'
@@ -3743,6 +3912,7 @@ def sign_report(exam_id):
         else:
             report_fields = {'study_reason': '', 'content': '', 'conclusion': ''}
 
+        report_fields = remove_indicative_brackets(report_fields)
         if not fields_are_complete(report_fields):
             connection.rollback()
             cursor.close()
@@ -3766,17 +3936,20 @@ def sign_report(exam_id):
         else:
             cursor.execute("""
                 UPDATE nextris.tbreport
-                SET iduser = %s
+                SET iduser = %s, study_reason = %s, content = %s, conclusion = %s
                 WHERE idexamination = %s
-            """, (reporter_physician_id, exam_id))
+            """, (reporter_physician_id, report_fields['study_reason'],
+                  report_fields['content'], report_fields['conclusion'], exam_id))
 
-        # Firmar sólo modifica el estado clínico. El PDF se renderiza bajo demanda.
+        # El médico firmante queda también como referente del estudio.
+        # El PDF se renderiza bajo demanda.
         query = """
             UPDATE nextris.tbexamination
-            SET IsReported=1, assignto=%s, reportdate=CURRENT_TIMESTAMP
+            SET IsReported=1, assignto=%s, idreferringphysician=%s,
+                reportdate=CURRENT_TIMESTAMP
             WHERE Guid=%s
         """
-        cursor.execute(query, (reporter_physician_id, exam_id))
+        cursor.execute(query, (reporter_physician_id, reporter_physician_id, exam_id))
 
         if cursor.rowcount == 0:
             connection.rollback()
@@ -3833,7 +4006,7 @@ def sign_report(exam_id):
 
                 query = f"""
                     SELECT e.Guid,
-                           e.studyinstanceuid,
+                           COALESCE(nextris.available_study_for_exam(e.guid), e.studyinstanceuid) AS studyinstanceuid,
                            CONCAT(dp.Name, ' ', dp.Surname) as patient_name,
                            dp.nationalcode,
                            st.Description as study_type,
@@ -3994,27 +4167,32 @@ def unsign_report(exam_id):
         }), 500
 
 
+@api_blueprint.route('/reports/<uuid:exam_id>/view', methods=['GET'])
+@jwt_required()
+def get_report_view(exam_id):
+    from apps.services.report_view_service import ReportViewUnavailable, resolve_report_view
+
+    if get_jwt().get('user_type', '').lower() == 'patient':
+        return jsonify(success=False, message='Use el visor de informes del portal de pacientes'), 403
+
+    try:
+        response = jsonify({'success': True, 'data': resolve_report_view(exam_id)})
+        response.headers['Cache-Control'] = 'no-store'
+        return response, 200
+    except ReportViewUnavailable as error:
+        return jsonify({'success': False, 'message': str(error), 'code': error.code}), error.status
+    except Exception:
+        return jsonify({'success': False, 'message': 'No se pudo obtener el informe'}), 500
+
+
 @api_blueprint.route('/reports/<exam_id>/pdf', methods=['GET'])
+@api_blueprint.route('/pdfs/by-exam/<exam_id>', methods=['GET'])
 @jwt_required()
 def get_report_pdf(exam_id):
-    """
-    Obtiene el PDF de un reporte
-    
-    Path:
-    - exam_id: GUID del examen
-    
-    Returns:
-    - Archivo PDF del reporte
-    """
-    return _render_report_pdf_response(exam_id)
+    """Visor HTML de Clínica Parque para clientes autenticados del RIS."""
+    if get_jwt().get('user_type', '').lower() == 'patient':
+        return jsonify(success=False, message='Use el visor de informes del portal de pacientes'), 403
 
-
-@api_blueprint.route('/pdfs/by-exam/<exam_id>', methods=['GET'])
-def serve_pdf_by_exam(exam_id):
-    """
-    Ruta canónica para abrir PDFs por GUID de examen.
-    Pública para compatibilidad con flujos legacy.
-    """
     return _render_report_pdf_response(exam_id)
 
 

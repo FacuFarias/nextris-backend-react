@@ -35,6 +35,7 @@ def normalize_user_id(identity):
 
 @api_blueprint.route('/patients', methods=['GET'])
 @jwt_required()
+@require_permission('patients.view')
 def get_patients():
     """
     Listar pacientes con paginación, búsqueda y conteo de estudios
@@ -451,6 +452,7 @@ def get_patients_by_location():
 
 @api_blueprint.route('/patients/<guid>', methods=['GET'])
 @jwt_required()
+@require_permission('patients.view')
 def get_patient(guid):
     """
     Obtener detalles completos de un paciente
@@ -1072,7 +1074,7 @@ def delete_patient(guid):
 
 @api_blueprint.route('/patients/merge', methods=['POST'])
 @jwt_required()
-@require_permission('patients.manage', include_role_permissions=True)
+@require_permission('tabs.gestion.view')
 def merge_patients():
     """
     Unificar/fusionar pacientes duplicados
@@ -1157,79 +1159,120 @@ def merge_patients():
 # ENDPOINTS DE HISTORIAL Y ESTUDIOS
 # ===========================
 
+def _read_patient_history(cursor, guid):
+    query = """
+        SELECT
+            ex.guid,
+            st.description AS estudio,
+            ex.createdon,
+            ex.localacc,
+            ex.isreported,
+            CONCAT(us_reporter.name,' ',us_reporter.surname) as medico_autor,
+            CASE WHEN nextris.available_study_for_exam(ex.guid) IS NOT NULL THEN 1 ELSE 0 END AS isimage,
+            mod.externalcode as modality,
+            CONCAT(us_referring.name,' ',us_referring.surname) as medico_referente,
+            CASE WHEN COALESCE(ex.isreported, 0) = 1 AND rep.guid IS NOT NULL
+                 THEN TRUE ELSE FALSE END AS report_available,
+            loc.name as ubicacion,
+            COALESCE(ex.hidden_in_portal, 0) as hidden_in_portal,
+            ex.studyinstanceuid
+        FROM nextris.tbexamination ex
+        LEFT JOIN nextris.isstudytype st ON ex.studytype_id = st.guid
+        LEFT JOIN nextris.datapatient data on data.guid=ex.idpatient
+        LEFT JOIN nextris.tbreport rep on rep.idexamination=ex.guid
+        LEFT JOIN nextris.tbuser us_reporter on us_reporter.guid=rep.iduser
+        LEFT JOIN nextris.tbuser us_referring on us_referring.guid=ex.idreferringphysician
+        LEFT JOIN nextris.ismodality mod on mod.guid=st.modality_id
+        LEFT JOIN nextris.isequipment eq ON ex.IdEquipment = eq.Guid
+        LEFT JOIN nextris.tblocation loc ON eq.location_id = loc.guid
+        WHERE data.guid = %s
+        ORDER BY ex.createdon DESC
+    """
+
+    cursor.execute(query, (guid,))
+
+    history = []
+    for row in cursor.fetchall():
+        history.append({
+            'guid': row[0],
+            'estudio': row[1] or 'Sin descripción',
+            'medico_autor': (row[5] or '').strip() or 'No asignado',
+            'medico_referente': (row[8] or '').strip() or 'No asignado',
+            'fecha': row[2].strftime('%d/%m/%Y %H:%M') if row[2] else 'Sin fecha',
+            'modalidad': row[7] or 'N/A',
+            'con_imagen': 'Sí' if row[6] == 1 else 'No',
+            'isreported': row[4],
+            'report_available': bool(row[9]),
+            'ubicacion': row[10] or 'Sin ubicación',
+            'hidden_in_portal': row[11],
+            'accession_number': row[3] or '',
+            'studyinstanceuid': row[12] or None
+        })
+
+    return history
+
+
 @api_blueprint.route('/patients/<guid>/history', methods=['GET'])
 @jwt_required()
+@require_permission('patients.view')
 def get_patient_history(guid):
-    """
-    Obtener el historial de estudios de un paciente
-    """
+    connection = None
     try:
-        db_config = get_db_config()
-        connection = psycopg2.connect(**db_config)
-        cursor = connection.cursor()
-        
-        query = """
-            SELECT
-                ex.guid,
-                st.description AS estudio,
-                ex.createdon,
-                ex.localacc,
-                ex.isreported,
-                CONCAT(us_reporter.name,' ',us_reporter.surname) as medico_autor,
-                ex.isimage,
-                mod.externalcode as modality,
-                CONCAT(us_referring.name,' ',us_referring.surname) as medico_referente,
-                CASE WHEN COALESCE(ex.isreported, 0) = 1 AND rep.guid IS NOT NULL
-                     THEN TRUE ELSE FALSE END AS report_available,
-                loc.name as ubicacion,
-                COALESCE(ex.hidden_in_portal, 0) as hidden_in_portal,
-                ex.studyinstanceuid
-            FROM nextris.tbexamination ex
-            LEFT JOIN nextris.isstudytype st ON ex.studytype_id = st.guid
-            LEFT JOIN nextris.datapatient data on data.guid=ex.idpatient
-            LEFT JOIN nextris.tbreport rep on rep.idexamination=ex.guid
-            LEFT JOIN nextris.tbuser us_reporter on us_reporter.guid=rep.iduser
-            LEFT JOIN nextris.tbuser us_referring on us_referring.guid=ex.idreferringphysician
-            LEFT JOIN nextris.ismodality mod on mod.guid=st.modality_id
-            LEFT JOIN nextris.isequipment eq ON ex.IdEquipment = eq.Guid
-            LEFT JOIN nextris.tblocation loc ON eq.location_id = loc.guid
-            WHERE data.guid = %s
-            ORDER BY ex.createdon DESC
-        """
-        
-        cursor.execute(query, (guid,))
-        
-        history = []
-        for row in cursor.fetchall():
-            history.append({
-                'guid': row[0],
-                'estudio': row[1] or 'Sin descripción',
-                'medico_autor': (row[5] or '').strip() or 'No asignado',
-                'medico_referente': (row[8] or '').strip() or 'No asignado',
-                'fecha': row[2].strftime('%d/%m/%Y %H:%M') if row[2] else 'Sin fecha',
-                'modalidad': row[7] or 'N/A',
-                'con_imagen': 'Sí' if row[6] == 1 else 'No',
-                'isreported': row[4],
-                'report_available': bool(row[9]),
-                'ubicacion': row[10] or 'Sin ubicación',
-                'hidden_in_portal': row[11],
-                'studyinstanceuid': row[12] or None
-            })
-        
-        cursor.close()
-        connection.close()
-        
-        return jsonify({
-            'success': True,
-            'data': history
-        }), 200
-        
-    except Exception as e:
-        print(f"[API PATIENT HISTORY] Error: {str(e)}")
-        return jsonify({
-            'success': False,
-            'message': str(e)
-        }), 500
+        connection = psycopg2.connect(**get_db_config())
+        with connection.cursor() as cursor:
+            history = _read_patient_history(cursor, guid)
+        return jsonify({'success': True, 'data': history}), 200
+    except Exception:
+        return jsonify({'success': False, 'message': 'No se pudo obtener el historial local'}), 500
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@api_blueprint.route('/patients/<guid>/history/combined', methods=['GET'])
+@jwt_required()
+@require_permission('patients.view')
+def get_patient_combined_history(guid):
+    from apps.services.infoparque import InfoParqueClient, combine_history, positive_integer
+    from apps.api.clinicaparque import _log_communication
+
+    connection = None
+    try:
+        connection = psycopg2.connect(**get_db_config())
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT patientid, patient_type FROM nextris.datapatient WHERE guid = %s', (guid,))
+            patient = cursor.fetchone()
+            if not patient:
+                return jsonify({'success': False, 'message': 'Paciente no encontrado'}), 404
+            local = _read_patient_history(cursor, guid)
+    except Exception:
+        return jsonify({'success': False, 'message': 'No se pudo obtener el historial local'}), 500
+    finally:
+        if connection is not None:
+            connection.close()
+
+    meta = {'status': 'not_applicable', 'message': 'La consulta de InfoParque requiere un paciente federado con patientid numérico positivo'}
+    external = []
+    try:
+        patient_id = positive_integer(patient[0])
+    except ValueError:
+        patient_id = None
+    if str(patient[1] or '').strip().upper() == 'F' and patient_id is not None:
+        start_time = datetime.now()
+        result = InfoParqueClient().patient_reports(patient_id)
+        meta = {'status': 'ok' if result['success'] else 'unavailable',
+                'message': 'Historial consultado en InfoParque' if result['success'] else result['error'],
+                'code': result['error_code']}
+        if result['success']:
+            external = result['data']
+        _log_communication(f'/api/pacsv1/pacientes/{patient_id}/informes',
+                           http_method='GET', patient_id=str(patient[0]),
+                           request_body=json.dumps({'pacienteId': patient_id}),
+                           response_status=result['external_status'],
+                           response_body=json.dumps(result['response_body'], ensure_ascii=False),
+                           success=result['success'], error_message=result['error'],
+                           start_time=start_time)
+    return jsonify({'success': True, 'data': combine_history(local, external), 'infoparque': meta}), 200
 
 
 @api_blueprint.route('/patients/examination/<exam_guid>/toggle-visibility', methods=['PUT'])
@@ -1281,6 +1324,7 @@ def toggle_exam_visibility(exam_guid):
 
 @api_blueprint.route('/patients/<guid>/history/report', methods=['GET'])
 @jwt_required()
+@require_permission('patients.view')
 def get_patient_history_for_report(guid):
     """
     Obtener historial resumido de un paciente para reportes
@@ -1325,6 +1369,7 @@ def get_patient_history_for_report(guid):
 
 @api_blueprint.route('/patients/<guid>/studies/count', methods=['GET'])
 @jwt_required()
+@require_permission('patients.view')
 def get_patient_studies_count(guid):
     """
     Obtener la cantidad de estudios de un paciente
@@ -1380,6 +1425,7 @@ def get_patient_studies_count(guid):
 
 @api_blueprint.route('/studies/reassign/list', methods=['GET'])
 @jwt_required()
+@require_permission('tabs.gestion.view')
 def get_studies_to_reassign():
     """
     Obtener lista de estudios para reasignar
@@ -1431,6 +1477,7 @@ def get_studies_to_reassign():
 
 @api_blueprint.route('/studies/reassign', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.gestion.view')
 def reassign_study():
     """
     Reasignar un estudio a otro paciente
@@ -1505,6 +1552,7 @@ def reassign_study():
 
 @api_blueprint.route('/studies/<exam_id>/image-link', methods=['GET'])
 @jwt_required()
+@require_permission('images.view')
 def get_study_image_link(exam_id):
     """
     Obtener el enlace de imágenes de un estudio
@@ -1515,7 +1563,7 @@ def get_study_image_link(exam_id):
         cursor = connection.cursor()
         
         cursor.execute("""
-            SELECT studyinstanceuid
+            SELECT nextris.available_study_for_exam(guid)
             FROM nextris.tbexamination 
             WHERE guid = %s
         """, (exam_id,))
@@ -1610,6 +1658,7 @@ def get_user_locations():
 
 @api_blueprint.route('/patients/reassign/list', methods=['GET'])
 @jwt_required()
+@require_permission('tabs.gestion.view')
 def get_patients_to_reassign():
     """
     Obtener lista de pacientes disponibles para reasignación

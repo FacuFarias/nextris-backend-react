@@ -86,6 +86,10 @@ def create_for_exam(examination_id, created_by=None, connection=None, share_type
             raise ValueError("El examen no tiene StudyInstanceUID")
 
         study_iuid, location_id = str(row[0]), row[1]
+        if share_type == 'image_share':
+            cursor.execute('SELECT 1 FROM nextris.available_pacs_study WHERE study_iuid=%s', (study_iuid,))
+            if not cursor.fetchone():
+                raise ValueError('El estudio no tiene imágenes disponibles')
         cursor.execute(
             """
             UPDATE nextris.tbviewer_share_link

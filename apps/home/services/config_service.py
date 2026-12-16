@@ -37,9 +37,11 @@ class ConfigService:
 
     @staticmethod
     def get_all_config():
-        """Obtiene toda la configuración actual"""
+        """Obtiene la configuración que pueden mostrar las vistas de administración."""
+        db_config = ConfigService.get_db_config()
+        db_config.pop('password')
         return {
-            'config': ConfigService.get_db_config(),
+            'config': db_config,
             'IPSERVER': ConfigService.get_ipserver(),
             'FHIR_SERVER_URL': ConfigService.get_fhir_server_url()
         }

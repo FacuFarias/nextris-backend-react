@@ -406,7 +406,7 @@ def manual_upload():
                             cursor.execute(
                                 """
                                 SELECT pk, study_iuid
-                                FROM public.study
+                                FROM nextris.available_pacs_study
                                 WHERE study_iuid = %s
                                 ORDER BY updated_time DESC NULLS LAST, pk DESC
                                 LIMIT 1
@@ -576,7 +576,11 @@ def manual_unlinked_studies():
             FROM nextris.tbmanual_uploads mu
             LEFT JOIN nextris.tbpacs_study_link sl ON sl.manual_upload_guid = mu.guid AND sl.link_status = 'linked'
             LEFT JOIN nextris.tbexamination e ON e.guid = sl.order_guid
-            WHERE 1 = 1
+            WHERE mu.pacs_status IS DISTINCT FROM 'rejected'
+              AND NOT EXISTS (SELECT 1 FROM public.rejected_instance ri
+                              WHERE ri.study_iuid = mu.study_instance_uid
+                                AND ri.series_iuid = mu.series_instance_uid
+                                AND ri.sop_iuid = mu.sop_instance_uid)
         """
 
         params = []
@@ -633,82 +637,33 @@ def manual_unlinked_studies():
 
         # Complementa el panel con estudios PACS sin vínculo activo.
         if include_pacs and has_pacs_link_table:
-            if all_locations:
-                cursor.execute("""
-                    SELECT
-                        s.pk,
-                        s.study_iuid,
-                        s.accession_no,
-                        s.study_date,
-                        s.study_time,
-                        s.study_desc,
-                        COALESCE(pn.alphabetic_name, 'PACS SIN NOMBRE') AS patient_name,
-                        s.updated_time,
-                        STRING_AGG(DISTINCT sr.modality, ',') AS modalities
-                    FROM public.study s
-                    LEFT JOIN public.patient p ON p.pk = s.patient_fk
-                    LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
-                    LEFT JOIN nextris.tbpacs_study_link l
-                        ON l.pacs_study_pk = s.pk
-                       AND l.link_status = 'linked'
-                    LEFT JOIN public.series sr ON sr.study_fk = s.pk
-                    WHERE l.id IS NULL
-                    GROUP BY s.pk, s.study_iuid, s.accession_no, s.study_date, s.study_time,
-                             s.study_desc, pn.alphabetic_name, s.updated_time
+            # Limit studies before inspecting their series; otherwise the availability
+            # semi-join expands the full archive before applying the 500-row limit.
+            pacs_location_filter = "AND s.location_id = %s" if location_id and not all_locations else ""
+            pacs_params = (location_id,) if pacs_location_filter else ()
+            cursor.execute(f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT s.* FROM nextris.available_pacs_study s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM nextris.tbpacs_study_link l
+                        WHERE l.pacs_study_pk = s.pk AND l.link_status = 'linked'
+                    )
+                    {pacs_location_filter}
                     ORDER BY s.updated_time DESC NULLS LAST, s.pk DESC
                     LIMIT 500
-                """)
-            elif location_id:
-                cursor.execute("""
-                    SELECT
-                        s.pk,
-                        s.study_iuid,
-                        s.accession_no,
-                        s.study_date,
-                        s.study_time,
-                        s.study_desc,
-                        COALESCE(pn.alphabetic_name, 'PACS SIN NOMBRE') AS patient_name,
-                        s.updated_time,
-                        STRING_AGG(DISTINCT sr.modality, ',') AS modalities
-                    FROM public.study s
-                    LEFT JOIN public.patient p ON p.pk = s.patient_fk
-                    LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
-                    LEFT JOIN nextris.tbpacs_study_link l
-                        ON l.pacs_study_pk = s.pk
-                       AND l.link_status = 'linked'
-                    LEFT JOIN public.series sr ON sr.study_fk = s.pk
-                    WHERE l.id IS NULL
-                      AND s.location_id = %s
-                    GROUP BY s.pk, s.study_iuid, s.accession_no, s.study_date, s.study_time,
-                             s.study_desc, pn.alphabetic_name, s.updated_time
-                    ORDER BY s.updated_time DESC NULLS LAST, s.pk DESC
-                    LIMIT 500
-                """, (location_id,))
-            else:
-                cursor.execute("""
-                    SELECT
-                        s.pk,
-                        s.study_iuid,
-                        s.accession_no,
-                        s.study_date,
-                        s.study_time,
-                        s.study_desc,
-                        COALESCE(pn.alphabetic_name, 'PACS SIN NOMBRE') AS patient_name,
-                        s.updated_time,
-                        STRING_AGG(DISTINCT sr.modality, ',') AS modalities
-                    FROM public.study s
-                    LEFT JOIN public.patient p ON p.pk = s.patient_fk
-                    LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
-                    LEFT JOIN nextris.tbpacs_study_link l
-                        ON l.pacs_study_pk = s.pk
-                       AND l.link_status = 'linked'
-                    LEFT JOIN public.series sr ON sr.study_fk = s.pk
-                    WHERE l.id IS NULL
-                    GROUP BY s.pk, s.study_iuid, s.accession_no, s.study_date, s.study_time,
-                             s.study_desc, pn.alphabetic_name, s.updated_time
-                    ORDER BY s.updated_time DESC NULLS LAST, s.pk DESC
-                    LIMIT 500
-                """)
+                )
+                SELECT s.pk, s.study_iuid, s.accession_no, s.study_date, s.study_time,
+                       s.study_desc, COALESCE(pn.alphabetic_name, 'PACS SIN NOMBRE'),
+                       s.updated_time, modalities.modalities
+                FROM candidates s
+                LEFT JOIN public.patient p ON p.pk = s.patient_fk
+                LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
+                LEFT JOIN LATERAL (
+                    SELECT STRING_AGG(DISTINCT sr.modality, ',') AS modalities
+                    FROM nextris.available_pacs_series sr WHERE sr.study_fk = s.pk
+                ) modalities ON TRUE
+                ORDER BY s.updated_time DESC NULLS LAST, s.pk DESC
+            """, pacs_params)
 
             pacs_rows = cursor.fetchall()
 
@@ -928,12 +883,12 @@ def dicom_missing_image_candidates():
                 COUNT(DISTINCT sr.pk) AS series_count,
                 COUNT(i.pk) AS instance_count,
                 trim(COALESCE(s.accession_no, '')) = trim(COALESCE(%s, '')) AS accession_matches
-            FROM public.study s
+            FROM nextris.available_pacs_study s
             INNER JOIN public.patient pp ON pp.pk = s.patient_fk
             INNER JOIN public.dicomattrs da ON da.pk = pp.dicomattrs_fk
             LEFT JOIN public.person_name pn ON pn.pk = pp.pat_name_fk
-            LEFT JOIN public.series sr ON sr.study_fk = s.pk
-            LEFT JOIN public.instance i ON i.series_fk = sr.pk
+            LEFT JOIN nextris.available_pacs_series sr ON sr.study_fk = s.pk
+            LEFT JOIN nextris.available_pacs_instance i ON i.series_fk = sr.pk
             WHERE public._parse_dicom_patient_id(da.attrs) = %s
               AND NOT EXISTS (
                   SELECT 1
@@ -1041,7 +996,7 @@ def dicom_link_missing_image():
             """
             SELECT s.pk, s.study_iuid,
                    public._parse_dicom_patient_id(da.attrs)
-            FROM public.study s
+            FROM nextris.available_pacs_study s
             INNER JOIN public.patient pp ON pp.pk = s.patient_fk
             INNER JOIN public.dicomattrs da ON da.pk = pp.dicomattrs_fk
             WHERE s.pk = %s
@@ -1206,7 +1161,7 @@ def dicom_link_study():
         if upload_guid:
             # Obtener el study_instance_uid del registro seleccionado
             cursor.execute(
-                "SELECT study_instance_uid, patient_name FROM nextris.tbmanual_uploads WHERE guid = %s",
+                "SELECT study_instance_uid, patient_name FROM nextris.tbmanual_uploads WHERE guid = %s AND pacs_status IS DISTINCT FROM 'rejected'",
                 (upload_guid,)
             )
             upload_row = cursor.fetchone()
@@ -1221,7 +1176,7 @@ def dicom_link_study():
             manual_upload_guid = upload_guid
         elif pacs_study_pk:
             cursor.execute(
-                "SELECT pk, study_iuid FROM public.study WHERE pk = %s",
+                "SELECT pk, study_iuid FROM nextris.available_pacs_study WHERE pk = %s",
                 (pacs_study_pk,)
             )
             pacs_row = cursor.fetchone()
@@ -1239,7 +1194,7 @@ def dicom_link_study():
             cursor.execute(
                 """
                 SELECT pk, study_iuid
-                FROM public.study
+                FROM nextris.available_pacs_study
                 WHERE study_iuid = %s
                 ORDER BY updated_time DESC NULLS LAST, pk DESC
                 LIMIT 1
@@ -1258,6 +1213,12 @@ def dicom_link_study():
             study_instance_uid = pacs_row[1]
             patient_name = 'PACS Study'
 
+        cursor.execute('SELECT 1 FROM nextris.available_pacs_study WHERE study_iuid = %s', (study_instance_uid,))
+        if not cursor.fetchone():
+            cursor.close()
+            conn.close()
+            return jsonify({'success': False, 'error': 'El estudio no tiene imágenes disponibles'}), 409
+
         order_study_uuid = exam_result[2]
 
         cursor.execute("""
@@ -1274,7 +1235,7 @@ def dicom_link_study():
         if has_pacs_link_table and not resolved_pacs_study_pk:
             cursor.execute("""
                 SELECT pk, study_iuid
-                FROM public.study
+                FROM nextris.available_pacs_study
                 WHERE study_iuid = %s
                 ORDER BY updated_time DESC NULLS LAST, pk DESC
                 LIMIT 1
@@ -1756,6 +1717,7 @@ def dicom_unlink_study():
 
 @api_blueprint.route('/dicom/studies-by-location/<location_id>', methods=['GET'])
 @jwt_required()
+@require_permission('images.view')
 def get_studies_by_location(location_id):
     """
     Obtiene estudios DICOM (de public.study) por location_id
@@ -1840,7 +1802,7 @@ def get_studies_by_location(location_id):
         offset = (page - 1) * per_page
         
         # Query base
-        base_query = """
+        base_select = """
             SELECT 
                 s.pk,
                 s.study_iuid,
@@ -1882,18 +1844,24 @@ def get_studies_by_location(location_id):
                             AND exam.studytype_id IS NOT NULL
                     )
                 ) as has_studytype,
-                (SELECT MAX(sr.modality) FROM public.series sr WHERE sr.study_fk = s.pk) as modality,
-                (SELECT MAX(sr.sending_aet) FROM public.series sr WHERE sr.study_fk = s.pk) as sending_aet,
-                (SELECT COUNT(*) FROM public.series sr WHERE sr.study_fk = s.pk) as num_series,
-                (SELECT COUNT(*) FROM public.instance i 
-                 JOIN public.series sr ON sr.pk = i.series_fk 
-                 WHERE sr.study_fk = s.pk) as num_instances
-            FROM public.study s
+                (SELECT MAX(sr.modality) FROM public.series sr WHERE sr.study_fk = s.pk
+                 AND (SELECT TRUE FROM nextris.available_pacs_instance i WHERE i.series_fk=sr.pk LIMIT 1)) as modality,
+                (SELECT MAX(sr.sending_aet) FROM public.series sr WHERE sr.study_fk = s.pk
+                 AND (SELECT TRUE FROM nextris.available_pacs_instance i WHERE i.series_fk=sr.pk LIMIT 1)) as sending_aet,
+                (SELECT COUNT(*) FROM public.series sr WHERE sr.study_fk = s.pk
+                 AND (SELECT TRUE FROM nextris.available_pacs_instance i WHERE i.series_fk=sr.pk LIMIT 1)) as num_series,
+                (SELECT COALESCE(SUM((SELECT COUNT(*) FROM nextris.available_pacs_instance i
+                                     WHERE i.series_fk=sr.pk)),0)::bigint
+                 FROM public.series sr WHERE sr.study_fk=s.pk) as num_instances
+        """
+        base_from = """
+            FROM nextris.available_pacs_study s
             LEFT JOIN public.patient p ON p.pk = s.patient_fk
             LEFT JOIN public.dicomattrs da ON da.pk = p.dicomattrs_fk
             LEFT JOIN public.person_name pn ON pn.pk = p.pat_name_fk
             WHERE 1=1
         """
+        base_query = base_select + base_from
         
         params = []
         
@@ -1960,7 +1928,7 @@ def get_studies_by_location(location_id):
             base_query += """
                 AND EXISTS (
                     SELECT 1
-                    FROM public.series sr_mod
+                    FROM nextris.available_pacs_series sr_mod
                     WHERE sr_mod.study_fk = s.pk
                       AND COALESCE(sr_mod.modality, '') ILIKE %s
                 )
@@ -1981,7 +1949,20 @@ def get_studies_by_location(location_id):
         
         # Agregar ordenamiento y paginación
         order_clause = sort_column_map[sort_column].format(dir=sort_direction.upper())
-        query = base_query + f" ORDER BY {order_clause} LIMIT %s OFFSET %s"
+        if sort_column not in {'modality', 'is_linked', 'has_studytype', 'num_series'}:
+            # Materialize the page before computing counts/availability badges.
+            # Otherwise PostgreSQL may evaluate those correlated projections for
+            # the whole archive while sorting the candidates.
+            filtered_from = base_query[len(base_select):]
+            page_from = base_from.replace(
+                'FROM nextris.available_pacs_study s',
+                'FROM matched_page mp JOIN public.study s ON s.pk = mp.pk',
+            )
+            query = (f"WITH matched_page AS MATERIALIZED (SELECT s.pk {filtered_from} "
+                     f"ORDER BY {order_clause} LIMIT %s OFFSET %s) "
+                     + base_select + page_from + f" ORDER BY {order_clause}")
+        else:
+            query = base_query + f" ORDER BY {order_clause} LIMIT %s OFFSET %s"
         params.extend([per_page, offset])
         
         cursor.execute(query, params)
@@ -2059,6 +2040,7 @@ def get_studies_by_location(location_id):
 
 @api_blueprint.route('/dicom/studies/reassign', methods=['POST'])
 @jwt_required()
+@require_permission('tabs.gestion.view')
 def reassign_dicom_study():
     """
     Reasignar un estudio DICOM (PACS) a otro paciente.
@@ -2108,7 +2090,7 @@ def reassign_dicom_study():
             # 1. Verificar que el estudio existe y obtener datos
             cursor.execute("""
                 SELECT s.study_iuid, s.accession_no, s.study_desc
-                FROM public.study s 
+                FROM nextris.available_pacs_study s
                 WHERE s.pk = %s
             """, (study_pk,))
             study_row = cursor.fetchone()
@@ -2340,6 +2322,7 @@ def reassign_dicom_study():
 
 @api_blueprint.route('/dicom/studies/<int:study_pk>', methods=['PUT'])
 @jwt_required()
+@require_permission('patients.manage')
 def update_dicom_study(study_pk):
     """
     Actualizar datos de un estudio DICOM en PACS y/o su examen vinculado en NextRIS.
@@ -2406,7 +2389,7 @@ def update_dicom_study(study_pk):
                 cursor.execute("""
                     UPDATE nextris.tbexamination 
                     SET localacc = %s 
-                    WHERE studyinstanceuid = (SELECT study_iuid FROM public.study WHERE pk = %s)
+                    WHERE studyinstanceuid = (SELECT study_iuid FROM nextris.available_pacs_study WHERE pk = %s)
                 """, (data['accession_no'], study_pk))
                 conn.commit()
         
@@ -2415,7 +2398,7 @@ def update_dicom_study(study_pk):
             cursor.execute("""
                 UPDATE nextris.tbexamination 
                 SET studytype_id = %s 
-                WHERE studyinstanceuid = (SELECT study_iuid FROM public.study WHERE pk = %s)
+                WHERE studyinstanceuid = (SELECT study_iuid FROM nextris.available_pacs_study WHERE pk = %s)
             """, (studytype_id, study_pk))
             conn.commit()
         
@@ -2437,6 +2420,7 @@ def update_dicom_study(study_pk):
 
 @api_blueprint.route('/dicom/study-examination', methods=['GET'])
 @jwt_required()
+@require_permission('images.view')
 def get_study_examination():
     """
     Obtiene el examination vinculado a un estudio PACS por study_iuid.

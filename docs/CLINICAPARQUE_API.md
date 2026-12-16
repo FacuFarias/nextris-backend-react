@@ -1148,7 +1148,7 @@ Si solo se quiere informar que fue leído, puede omitirse `report` y enviar
 `narrative`, `findings`, `impression(s)`, `conclusions`, además de
 `study_uid` y `rad_id`. Los canónicos prevalecen y los campos
 omitidos no sobrescriben datos. Sin contenido no se crea reporte; con contenido
-parcial se guarda finalizado, consultable y generable a PDF, pero no editable.
+parcial se guarda finalizado y no editable; su visualización consulta Clínica Parque.
 
 #### Respuesta exitosa (200)
 
@@ -1260,8 +1260,185 @@ curl -X POST http://192.168.0.76:5001/api/clinicaparque/addenda \
 9. **Vinculación automática**: Al crear paciente (vía API o DICOM), se buscan y vinculan automáticamente todos los estudios existentes en el PACS para ese paciente
 # Compatibilidad de campos de reportes
 
-La integración acepta el formato canónico `study_reason`, `content` y
-`conclusion`, además del payload histórico. En los envíos salientes se conserva
-el contrato existente: `findings` contiene `content`, `conclusions` contiene
-`conclusion`, y `technique`/`impressions` se envían vacíos. Las addendas se
-anexan como bloques fechados dentro de Contenido y/o Conclusión.
+La API entrante de NextRIS acepta el formato canónico `study_reason`, `content`
+y `conclusion`, además del payload histórico. Este contrato entrante es
+independiente del envío a InfoParque.
+
+## InfoParque: contrato saliente e historial
+
+El contrato de referencia es `/var/www/api-pacs.md`. La documentación completa
+conciliada se encuentra en `/var/www/documentation/docs/api/infoparque.md`.
+
+- Base: `INFOPARQUE_BASE_URL`, por defecto `http://192.168.0.237`.
+- Credencial: `INFOPARQUE_TOKEN`, sin defecto y separada de `CLINICAPARQUE_TOKEN`.
+- Consulta: `GET /api/pacsv1/pacientes/{pacienteId}/informes`; el paciente federado
+  (`patient_type=F`) se identifica por `datapatient.patientid`, entero positivo.
+- Entrega: `POST /api/pacsv1/informes`, con Bearer Token y JSON plano:
+  `orderId`, `accession_number`, `rad_id`, `procedure_code` y `report`.
+- Textos: `study_reason → report.motivo`, `content → report.relato`,
+  `conclusion → report.conclusion`. Son obligatorios y se envían como texto
+  plano, sin etiquetas HTML. Los párrafos, listas y `<br>` se convierten en
+  saltos de línea `\n` y las entidades HTML se decodifican. Esta conversión
+  se aplica al envío, conservando el formato del informe guardado en NextRIS. Se conserva la
+  consolidación canónica de informes antiguos, sin inventar contenido clínico.
+- `procedure_code` sale de `isstudytype.code` como entero positivo.
+  Lateralidad opcional: DERECHA→D, IZQUIERDA→I, BILATERAL→B.
+- `rad_id` se obtiene de `tbuser_medical_data.integration_id_1` del autor
+  (`tbreport.iduser`) y se envía como entero positivo. Se configura en
+  Usuarios / Personal → Datos médicos → Rad ID Clínica Parque. Si falta,
+  no se intenta el envío; no se sustituye por el username.
+- Para identificar médicos al recibir órdenes o informes, se prioriza
+  `integration_id_1` y se conserva la búsqueda por username/DNI para clientes antiguos.
+- Se omiten `rad_id2` y `report.diagnostico`; no se envían los antiguos nodos
+  `patient`/`order`, `viewer_link`, UID ni fechas adicionales.
+- Solo se confirma entrega con HTTP 200, `success=true`, `status=200`,
+  `action=completed` y `data.accession_number` coincidente. Se conservan los
+  códigos y mensajes de rechazo.
+
+### Rutas internas y conciliación
+
+`GET /api/patients/{guid}/history/combined` (JWT) combina ambas fuentes por
+paciente y accession. InfoParque tiene prioridad en pantalla; no se importan
+ni sobrescriben informes locales. Devuelve `infoparque.status` como `ok`,
+`unavailable` o `not_applicable`. Ante fallos externos conserva el historial
+local y avisa. Los campos activos `textos` y los apéndices se muestran en un
+lector sanitizado, sin inventar PDF o imágenes locales.
+
+`POST /api/examinations/{exam_id}/send-infoparque` (JWT y permiso
+`distribution.perform`) permite enviar desde Distribución. La ruta Bearer
+`POST /api/clinicaparque/reports/send` sigue aceptando `orderId` y/o
+`accessionNumber`. Ambas y la cola automática utilizan el mismo cliente.
+Se conserva el retardo y la política de reintentos existente.
+
+`POST /api/clinicaparque/reports/send-test` está retirado: responde 410 sin
+realizar una petición externa. No usarlo como prueba.
+
+Las consultas GET y entregas POST tienen trazabilidad sin tokens, también
+fuera de una petición web. La consulta solo escribe el registro de comunicación.
+
+### Validación aislada
+
+Ejecutar únicamente `venv/bin/python tests/test_infoparque_contract.py`, que
+simula HTTP y PostgreSQL y bloquea sockets. No iniciar la aplicación,
+reiniciar servicios, firmar informes, reprocesar la cola ni ejecutar suites
+contra la base activa durante la validación. Las pruebas simuladas no
+confirman la aceptación del informe por el receptor externo.
+
+
+### Reintentos desde el registro de integración
+
+Los envíos fallidos o cancelados ofrecen **Reintentar envío**; los intentos del
+historial ofrecen **Reenviar reporte**. El menú se abre al pasar el cursor o
+hacer clic y permite elegir:
+
+- **Reenviar mismo reporte**: utiliza el JSON conservado del intento seleccionado
+  o de la cola, sin reconstruirlo con los campos actuales.
+- **Reenviar última versión**: prepara el informe firmado actual y conserva ese
+  contenido para los reintentos automáticos posteriores.
+
+`POST /api/clinicaparque/report-queue/<uuid>/send-now` acepta
+`{"version": "same"}` o `{"version": "latest"}` (predeterminado: `latest`).
+Admite colas pendientes, pausadas, fallidas y canceladas; rechaza las que ya se
+están procesando o fueron enviadas.
+
+`POST /api/clinicaparque/logs/<uuid>/resend` requiere el mismo campo `version`
+y un intento POST de `/clinicaparque/reports/send`. Resuelve la orden y consume
+los temporizadores pendientes antes de reclamar el reenvío. Ambos endpoints
+requieren JWT y permiso `distribution.perform`; conservan las validaciones de
+firma y estado del estudio. Cada envío registra su contenido y operador.
+
+La migración `deployment/migrations/20261022_clinicaparque_queue_payload.sql`
+agrega `report_payload JSONB`. Las nuevas firmas guardan una copia del reporte
+en la cola y los intentos guardan el mensaje antes de llamar al sistema externo.
+Los registros antiguos sin copia muestran la opción del mismo reporte
+deshabilitada y permiten enviar la última versión. No se reconstruye una versión
+histórica que no se conservó.
+
+
+### Visualización sin PDFs
+
+La apertura de informes consulta siempre Clínica Parque, incluso para informes
+redactados en NextRIS. Se conservan redacción, guardado, firma y envío; la lectura
+usa el informe externo y no genera PDFs ni abre una copia local ante fallos.
+Los correos y WhatsApp usan el texto externo sin adjuntos PDF. Ver
+[Consulta de informes](REPORT_VIEW_FALLBACK.md) para las rutas de compatibilidad,
+validaciones y pruebas.
+
+En el portal, primero se intenta el accession exacto. Como segunda opción se
+comprueba modalidad y fecha del estudio, abriendo automáticamente solo una
+coincidencia única. Cuando hay varias o no hay coincidencia, la tercera opción
+permite elegir entre hasta cinco informes similares al estudio, priorizando el
+mismo día y procedimiento. Si no hay candidatos ese día, se buscan procedimientos
+semejantes con hasta tres días de diferencia; no se ofrece todo el historial.
+Si la tercera opción devuelve un único candidato visible, el portal lo abre
+directamente por ID; el selector se muestra cuando hay varios.
+La apertura usa el `id_informe` exacto de ese paciente, conserva los controles de
+pertenencia y visibilidad. Ver
+[alternativa por ID](REPORT_VIEW_FALLBACK.md#alternativa-por-id-de-informe-en-el-portal).
+
+### CP - Otros médicos (profesionales sin usuario)
+
+En **Configuración → Usuarios / Personal → CP - Otros médicos**, el personal con
+permiso `users.manage` puede registrar y editar profesionales de Clínica Parque
+sin crear cuentas de acceso. La pestaña incluye búsqueda por nombre/Rad ID y
+disponibilidad de firma y sello. No requiere contraseña, rol ni matrícula.
+
+Los registros se almacenan en `nextris.cp_other_doctors`, separados de `tbuser` y
+`tbuser_medical_data`: UUID, nombre completo, Rad ID, archivos de firma/sello y
+fechas de creación/actualización. Nombre y Rad ID son obligatorios; las imágenes
+pueden completarse posteriormente. El nombre debe coincidir con el que devuelve
+Clínica Parque (por ejemplo, `PÉREZ, ANA` si así figura en el informe).
+
+Aplicar antes de activar el código:
+`deployment/migrations/20261028_cp_other_doctors.sql`.
+
+| Endpoint de administración | Descripción |
+|---|---|
+| `GET /api/config/cp-other-doctors?q=...` | Lista, con búsqueda opcional por nombre o Rad ID |
+| `GET /api/config/cp-other-doctors/<uuid>` | Datos e imágenes de vista previa |
+| `POST /api/config/cp-other-doctors` | Alta de profesional |
+| `PUT /api/config/cp-other-doctors/<uuid>` | Edición de profesional |
+
+Todos requieren JWT de personal y `users.manage`. Alta/edición reciben
+`multipart/form-data`: `name` (hasta 255 caracteres), `rad_id` (entero positivo,
+hasta 100 dígitos), `firma_digital` y `sello_digital` (archivos opcionales).
+Los ceros iniciales del Rad ID se normalizan. Las dos APIs de gestión médica
+usan un bloqueo transaccional compartido y rechazan identificadores ya asignados
+en cualquiera de los catálogos, incluyendo usuarios con Rad ID antiguo con ceros
+iniciales. La tabla también exige unicidad del Rad ID entre médicos externos.
+Las importaciones o escrituras SQL que omitan estas APIs deben respetar la misma
+regla de identidad; los duplicados preexistentes no se modifican automáticamente.
+
+Se aceptan PNG, JPEG y GIF de hasta 5 MB/16 millones de píxeles, verificando
+extensión y contenido antes de escribir. Los archivos se guardan bajo
+`media/firmas` con nombres aleatorios. Una edición sin archivo conserva la imagen
+anterior; ante un fallo de transacción se eliminan los archivos nuevos. Las
+respuestas de consulta entregan imágenes PNG embebidas, sin rutas de disco, y
+usan `Cache-Control: no-store`.
+
+**Consulta de informes previos y portal:** la resolución considera tanto usuarios
+existentes como estos profesionales. Si el informe proporciona `rad_id`/`rad_id2`,
+se exige una coincidencia única por ese ID. Un ID desconocido, inválido o duplicado
+no se sustituye por una búsqueda por nombre. El contrato actual de lectura de
+InfoParque proporciona `profesional`/`profesional2` sin Rad ID: en ese caso se exige
+un nombre único, ignorando únicamente mayúsculas y espacios repetidos. Para los
+usuarios se conservan también los formatos de nombre y aclaración ya admitidos.
+Los homónimos entre ambos catálogos quedan sin imagen; se conserva siempre el
+nombre externo y se indica que la firma no está disponible. Firma y sello se
+resuelven de forma independiente. No se firma ni se modifica el contenido clínico
+del informe al consultar este catálogo.
+
+El visor de informes previos consulta `POST /api/reports/professional-signatures`
+con JSON `{profesional, profesional2, rad_id?, rad_id2?}` y recibe `data` con
+`professional`, `available`, `image`, `stamp_image`, `clarification` y `registration`.
+Requiere JWT de personal y alguno de los permisos `patients.view`,
+`tabs.worklist.view`, `reports.write` o `distribution.view`. Es una consulta de
+metadatos de presentación; el portal usa la misma resolución después de validar
+la pertenencia del estudio al paciente. Los médicos del catálogo no se convierten
+en autores locales ni se utilizan para firmar o enviar nuevos informes.
+
+Pruebas: `venv/bin/python tests/test_cp_other_doctors.py` y
+`venv/bin/python tests/test_patient_report_document.py`. Para verificar SQL real
+usando exclusivamente tablas temporales:
+`CP_DOCTORS_DB_TESTS=1 venv/bin/python tests/test_cp_other_doctors.py`.
+Interfaz sintética: `node tests/cp-other-doctors-ui.cjs` desde el frontend.
